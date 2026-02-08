@@ -909,4 +909,619 @@ Default recommendation:
 
 9) **Post-hoc calibration layers:** Are predicted expected scores well-calibrated across the full range? Does a chronologically-fitted calibration map (isotonic regression / Platt-style) improve reliability and Brier score without leakage?
 
-10) **Interpretability and causal claims:** If ratings are used for “team strength” claims, how much is confounded by schedule strength, injuries, or transfers? Can you quantify schedule effects (e.g., counterfactual schedule simulations) to separate “performance” from “opponent difficulty”?
+10) **Interpretability and causal claims:** If ratings are used for "team strength" claims, how much is confounded by schedule strength, injuries, or transfers? Can you quantify schedule effects (e.g., counterfactual schedule simulations) to separate "performance" from "opponent difficulty"?
+
+---
+---
+
+# V2: Data-Driven Extensions (Improved Glicko for Football)
+
+The baseline spec (Sections 1--13, Appendices A--B) defines a faithful Glicko-1/Glicko-2 implementation that uses **only match outcomes** ($S\in\{0,0.5,1\}$), team/player IDs, and dates. However, the dataset contains substantially more information that the baseline discards. This V2 addendum specifies **seven concrete extensions** that leverage unused data fields to produce a stronger rating and prediction system while preserving the Glicko update core.
+
+Each extension is self-contained: you may implement any subset. Dependencies between extensions are noted where they exist.
+
+---
+
+## 14) Gap analysis: unused data in the baseline
+
+The table below maps every available data column to its usage status in the V1 baseline.
+
+| Data source | Columns | V1 status | V2 extension |
+|---|---|---|---|
+| `Premier_League_Match.csv` | `home_team_goal`, `away_team_goal` | Used only for W/D/L mapping | Ext 1: margin-of-victory |
+| `Premier_League_Match.csv` | `B365H/D/A`, `WHH/D/A`, `VCH/D/A` (+ 7 other bookmakers) | **Unused** | Ext 2: market benchmark & draw calibration |
+| `Premier_League_Match.csv` | `shoton`, `shotoff`, `cross`, `corner` | **Unused** | Ext 6: match-dominance weighting |
+| `Premier_League_Match.csv` | `possession_home`, `possession_away` | **Unused** | Ext 6: match-dominance weighting |
+| `Premier_League_Match.csv` | `foulcommit`, `card` | **Unused** | Not used in V2 (low signal for strength) |
+| `Premier_League_Match.csv` | `home_player_X1..11`, `home_player_Y1..11` (and away) | **Unused** | Ext 4: position-weighted player contributions |
+| `Player_Attributes.csv` | `overall_rating`, `potential`, 35 skill attributes | Mentioned as "not required" | Ext 3: FIFA-informed priors; Ext 7: age-volatility |
+| `Player.csv` | `birthday`, `height`, `weight` | **Unused** | Ext 7: age-based volatility |
+| `Team_Attributes.csv` | 25 tactical/style columns | Mentioned as "not required" | Ext 5: tactical matchup covariate |
+
+**Data completeness notes** (from inspection of all 3,040 Premier League matches):
+
+- Betting odds: Bet365, William Hill, and VC Bet have **100% coverage**. Pinnacle has ~50% missing; Gamebookers/Betsson ~37% missing.
+- Possession: **100% complete** (decimal percentages, e.g., 54.75 / 45.25).
+- Match statistics (shoton, shotoff, cross, corner): **100% complete**, integer counts.
+- Player positional data: **100% complete**; values are discrete formation-template slots (not continuous coordinates).
+- Player Attributes: **183,978 rows** across ~11,000 players, time-series from 2007--2016.
+- Team Attributes: **1,458 rows** across ~300 teams, time-series from 2010--2015.
+
+---
+
+## 15) Extension 1: Margin-of-victory outcome mapping
+
+### 15.1 Motivation
+
+The baseline maps every win to $S=1$ regardless of whether the scoreline was 1--0 or 7--0. In football, goal difference is a **strong signal of latent strength difference**: a 5--0 result contains more information about the gap between teams than a 1--0 result decided by a deflected shot.
+
+Discarding this signal is the single largest information loss in the baseline.
+
+### 15.2 Continuous outcome function
+
+Replace the discrete $S\in\{0,0.5,1\}$ with a continuous outcome $\tilde{S}\in(0,1)$:
+
+$$
+\tilde{S}_{\text{home}} = \frac{1}{1 + e^{-\lambda\,\delta}}
+$$
+
+where $\delta = \text{home\_goals} - \text{away\_goals}$ and $\lambda > 0$ is a tunable **margin sensitivity** parameter.
+
+Properties:
+
+- $\delta=0 \Rightarrow \tilde{S}=0.5$ (draw unchanged).
+- $\delta>0 \Rightarrow \tilde{S}>0.5$; $\delta<0 \Rightarrow \tilde{S}<0.5$.
+- As $\lambda\to\infty$, $\tilde{S}$ converges to the discrete $\{0,0.5,1\}$ mapping.
+- As $\lambda\to 0$, all outcomes collapse toward $0.5$ (no information).
+
+$$
+\tilde{S}_{\text{away}} = 1 - \tilde{S}_{\text{home}}
+$$
+
+### 15.3 Configuration
+
+| Parameter | Symbol | Default | Range |
+|---|---|---|---|
+| `mov_enabled` | — | `false` | `true/false` |
+| `mov_lambda` | $\lambda$ | 0.7 | $(0, \infty)$; recommended search: $[0.3, 1.5]$ |
+
+**Calibration of $\lambda$:** Use the same rolling-origin Brier score protocol as Section A.2.2. A 1D grid search over $\lambda$ with other hyperparameters fixed is sufficient.
+
+### 15.4 Where $\tilde{S}$ enters the algorithm
+
+$\tilde{S}$ replaces $S$ **only** in the update equations:
+
+- Glicko-1 Section 5.4: replace $S_{ij}$ with $\tilde{S}_{ij}$ in the rating-change sum.
+- Glicko-2 Section 6.5: replace $S_{ij}$ with $\tilde{S}_{ij}$ in the $\Delta$ computation.
+
+$\tilde{S}$ does **not** replace $S$ in evaluation metrics. Brier score and log loss must still use the actual discrete outcome $S\in\{0,0.5,1\}$.
+
+### 15.5 Expected behavior
+
+- Teams that win by large margins gain more rating than narrow winners.
+- Teams that lose narrowly lose less rating than teams that are thrashed.
+- Draw outcomes are unaffected ($\delta=0$ always gives $\tilde{S}=0.5$).
+- With $\lambda\approx0.7$: a 1-goal win maps to $\tilde{S}\approx0.67$; a 3-goal win maps to $\tilde{S}\approx0.89$.
+
+### 15.6 Alternative: capped linear mapping
+
+If the logistic form is not desired, an alternative linear mapping is:
+
+$$
+\tilde{S}_{\text{home}} = \text{clip}\!\left(0.5 + \alpha\,\delta,\; \epsilon,\; 1-\epsilon\right)
+$$
+
+with $\alpha\approx0.075$ and $\epsilon=0.01$. This is simpler but less principled at extreme margins.
+
+---
+
+## 16) Extension 2: Betting market benchmark and draw model calibration
+
+### 16.1 Motivation
+
+The dataset contains decimal betting odds from up to 10 bookmakers. Three providers (Bet365, William Hill, VC Bet) have **100% coverage** across all 3,040 matches. Bookmaker odds represent **market-implied probabilities** produced by sophisticated models, large data teams, and market forces. They are the strongest available benchmark for any predictive model.
+
+The baseline spec (Section 7.2) notes that a draw model is needed for 1X2 probabilities but does not specify a training signal. Market odds provide exactly that signal.
+
+### 16.2 Converting odds to implied probabilities
+
+Decimal odds $O_H, O_D, O_A$ for home/draw/away are converted to raw implied probabilities:
+
+$$
+p_H^{\text{raw}} = \frac{1}{O_H},\quad p_D^{\text{raw}} = \frac{1}{O_D},\quad p_A^{\text{raw}} = \frac{1}{O_A}
+$$
+
+The overround (bookmaker margin) is $M = p_H^{\text{raw}} + p_D^{\text{raw}} + p_A^{\text{raw}} - 1$. Normalize via **multiplicative removal**:
+
+$$
+p_k = \frac{p_k^{\text{raw}}}{1 + M} \quad \text{for } k\in\{H,D,A\}
+$$
+
+### 16.3 Consensus market probability
+
+Average the normalized probabilities across bookmakers with complete data for that match. The recommended default set is `{B365, WH, VC}` (all 100% complete). If more providers are available for a given match, include them:
+
+$$
+\bar{p}_k = \frac{1}{|B|} \sum_{b\in B} p_k^{(b)} \quad \text{for } k\in\{H,D,A\}
+$$
+
+where $B$ is the set of bookmakers with non-null odds for that match.
+
+Store as additional columns: `market_home_prob`, `market_draw_prob`, `market_away_prob`.
+
+### 16.4 Usage A: Evaluation benchmark
+
+Add market-implied expected score as a benchmark prediction:
+
+$$
+E^{\text{market}}_{\text{home}} = \bar{p}_H + 0.5\,\bar{p}_D
+$$
+
+Report side-by-side:
+
+| Metric | Glicko $E$ | Market $E^{\text{market}}$ |
+|---|---|---|
+| Brier score | $\text{BS}_{\text{glicko}}$ | $\text{BS}_{\text{market}}$ |
+| Log loss (if 1X2) | $\text{LL}_{\text{glicko}}$ | $\text{LL}_{\text{market}}$ |
+
+This answers the question: "How close does Glicko get to the information-rich betting market?"
+
+### 16.5 Usage B: Market-calibrated draw model
+
+The baseline's empirical draw mapping (Section 7.2, option 1) requires fitting $\Pr(\text{draw}\mid |\Delta R|)$ from data. Market odds provide a **supervised signal** for this fit.
+
+Procedure (chronological, no leakage):
+
+1. For each match $t$, record the tuple $(\Delta R_t,\; \bar{p}_{D,t})$ where $\Delta R_t = R_{\text{home}} - R_{\text{away}} + H$.
+2. Fit a model $\hat{p}_D(|\Delta R|)$ using only matches $1..t-1$. Recommended functional form:
+
+$$
+\hat{p}_D(x) = \beta_0\,\exp\!\left(-\beta_1\, x^2\right)
+$$
+
+where $x = |\Delta R| / 400$ (normalized rating gap), $\beta_0$ is the peak draw probability at equal strength, and $\beta_1$ controls how fast draw probability decays with rating difference.
+
+This Gaussian-shaped function satisfies the required constraints: symmetric in teams, peaks at $|\Delta R|=0$, decays toward zero for mismatches.
+
+3. Fit $\beta_0, \beta_1$ by minimizing squared error against $\bar{p}_D$ on a rolling training window, or by maximum likelihood against actual draw outcomes.
+
+### 16.6 Usage C: Glicko--market ensemble (optional, advanced)
+
+Blend Glicko's $E$ with market $E^{\text{market}}$ via a mixing weight $\alpha_{\text{mix}}$:
+
+$$
+E^{\text{blend}} = \alpha_{\text{mix}}\, E^{\text{glicko}} + (1-\alpha_{\text{mix}})\, E^{\text{market}}
+$$
+
+Tune $\alpha_{\text{mix}} \in [0,1]$ on validation Brier score. This tests whether Glicko captures any signal **beyond** what the market already prices in.
+
+### 16.7 Configuration
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `market_benchmark_enabled` | `true` | Always compute for comparison |
+| `market_bookmakers` | `["B365", "WH", "VC"]` | Providers with 100% coverage |
+| `market_draw_model_enabled` | `false` | Enable market-calibrated draw model |
+| `market_ensemble_enabled` | `false` | Enable blended predictions |
+| `market_ensemble_alpha` | 0.5 | Mixing weight; tune on validation |
+
+### 16.8 Predictions storage (updated)
+
+Extend `predictions.csv` with:
+
+- `market_home_prob`, `market_draw_prob`, `market_away_prob`
+- `market_home_E`
+- `blend_home_E` (if ensemble enabled)
+
+---
+
+## 17) Extension 3: FIFA-rating-informed player priors
+
+### 17.1 Motivation
+
+The baseline initializes every new entity at $(R, RD) = (1500, 350)$, treating a world-class striker and an unknown youth player identically. `Player_Attributes.csv` contains FIFA `overall_rating` values (scale 0--100) for 11,000+ players with **time-series** granularity. This is a strong prior that dramatically reduces cold-start error.
+
+### 17.2 Data join
+
+For a player appearing for the first time in match at date $d$:
+
+1. Look up all rows in `Player_Attributes.csv` where `player_api_id` matches and `date ≤ d`.
+2. Select the row with the **most recent** `date` before $d$.
+3. Extract `overall_rating` (integer, typically 40--95 for Premier League players).
+
+If no prior attribute record exists (rare), fall back to $(R, RD) = (1500, 350)$.
+
+### 17.3 Mapping FIFA rating to Glicko scale
+
+Define a linear mapping from FIFA overall rating $F\in[0,100]$ to initial Glicko rating:
+
+$$
+R_{\text{init}}(F) = R_{\text{base}} + \gamma\,(F - F_{\text{center}})
+$$
+
+where:
+
+| Parameter | Symbol | Default | Rationale |
+|---|---|---|---|
+| `fifa_prior_enabled` | — | `false` | Toggle |
+| `fifa_R_base` | $R_{\text{base}}$ | 1500 | Center of Glicko scale |
+| `fifa_F_center` | $F_{\text{center}}$ | 67 | Approximate median Premier League rating |
+| `fifa_gamma` | $\gamma$ | 10 | Rating points per FIFA point; tune on validation |
+
+Example: A player with FIFA rating 85 initializes at $R = 1500 + 10\times(85-67) = 1680$.
+
+### 17.4 Initial RD with FIFA prior
+
+Because the FIFA rating provides a meaningful prior, the initial uncertainty should be **reduced** compared to a completely unknown player:
+
+$$
+RD_{\text{init}} = RD_{\text{prior}} \quad \text{(e.g., 200 instead of 350)}
+$$
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `fifa_initial_RD` | 200 | Lower than 350 because we have informative prior |
+
+If no FIFA data is available, use the standard $(1500, 350)$.
+
+### 17.5 Scope
+
+This extension applies **only in player mode or hybrid mode**. In team mode, entities are teams and FIFA player ratings are not directly applicable. (A team-level variant could average the lineup's FIFA ratings, but that conflates this extension with Extension 4.)
+
+### 17.6 Implementation requirement
+
+- The FIFA attribute lookup must use **only data available before the match date** (no future leakage).
+- Cache the most recent attribute per player to avoid repeated CSV scans.
+
+---
+
+## 18) Extension 4: Position-weighted player contributions
+
+### 18.1 Motivation
+
+The baseline (Section 2.4) assigns each of 11 players a uniform weight $w = 1/11$. But not all positions contribute equally to match outcome: a goalkeeper's individual skill matters differently than a central midfielder's. The positional data in the match CSV (`home_player_X1..11`, `home_player_Y1..11`) encodes **formation templates** — discrete slot positions that reveal each player's tactical role.
+
+### 18.2 Position classification from formation data
+
+Player position slot 1 (X=1, Y=1) is always the goalkeeper. For outfield players, classify by the Y-coordinate (which maps to the vertical line on the pitch in this dataset's encoding):
+
+| Y-coordinate range | Position group | Typical slots |
+|---|---|---|
+| Y = 1 | Goalkeeper (GK) | Slot 1 only |
+| Y ∈ {2, 3} | Defender (DEF) | Slots 2--5 typically |
+| Y ∈ {4, 5, 6, 7} | Midfielder (MID) | Slots 6--8 typically |
+| Y ∈ {8, 9, 10, 11} | Forward (FWD) | Slots 9--11 typically |
+
+**Implementation note:** The X/Y values in this dataset are discrete (small integer ranges 1--11). Use Y-coordinate thresholds to classify. Verify by spot-checking known players' positions.
+
+### 18.3 Position-based weight function
+
+Define a weight for each position group:
+
+$$
+w_{\text{pos}} = \frac{\alpha_{\text{pos}}}{\sum_{p \in \text{lineup}} \alpha_{\text{pos}(p)}}
+$$
+
+where $\alpha$ is a raw importance factor:
+
+| Position group | $\alpha$ (default) | Rationale |
+|---|---|---|
+| GK | 0.5 | Goalkeepers influence score outcomes less directly |
+| DEF | 1.0 | Baseline |
+| MID | 1.2 | Central to both creation and prevention |
+| FWD | 1.3 | Direct influence on scoring |
+
+The normalization ensures that per-match total weight sums to 1 per team (preserving the information-weighting principle from Section 2.4).
+
+### 18.4 Configuration
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `position_weights_enabled` | `false` | Toggle |
+| `position_alpha_gk` | 0.5 | Weight factor for GK |
+| `position_alpha_def` | 1.0 | Weight factor for DEF |
+| `position_alpha_mid` | 1.2 | Weight factor for MID |
+| `position_alpha_fwd` | 1.3 | Weight factor for FWD |
+
+### 18.5 Interaction with Extension 3
+
+If both FIFA priors (Ext 3) and position weights (Ext 4) are enabled, apply both: FIFA rating sets the initial $R$, position weight sets the $w_{ij}$ contribution per game. They are orthogonal.
+
+---
+
+## 19) Extension 5: Team tactical matchup covariate
+
+### 19.1 Motivation
+
+`Team_Attributes.csv` contains detailed tactical profiles: build-up speed, defensive pressure, pressing intensity, chance creation style, and defensive line depth. Football experts widely recognize that **matchup dynamics** matter: a high-pressing team may perform better against a slow build-up team, but worse against a quick counter-attacking team. A flat Glicko update ignores this.
+
+### 19.2 Tactical feature extraction
+
+For each team at match date $d$, look up the most recent row in `Team_Attributes.csv` (by `team_api_id` and `date ≤ d`). Extract a reduced tactical feature vector using the numeric columns:
+
+$$
+\mathbf{t} = \bigl(\text{buildUpPlaySpeed},\ \text{buildUpPlayPassing},\ \text{chanceCreationPassing},\ \text{chanceCreationCrossing},\ \text{chanceCreationShooting},\ \text{defencePressure},\ \text{defenceAggression},\ \text{defenceTeamWidth}\bigr) \in \mathbb{R}^8
+$$
+
+### 19.3 Tactical distance
+
+Define a **tactical distance** between home and away teams:
+
+$$
+d_{\text{tac}} = \|\mathbf{t}_{\text{home}} - \mathbf{t}_{\text{away}}\|_2
+$$
+
+Normalize by the training-set standard deviation of $d_{\text{tac}}$ to produce $\hat{d}_{\text{tac}} \in [0, \infty)$.
+
+### 19.4 Tactical covariate in prediction
+
+Apply the tactical distance as a covariate that **modulates the expected score** at prediction time (not inside the rating update):
+
+$$
+E'_{\text{home}} = E_{\text{home}} + \beta_{\text{tac}}\, f(\hat{d}_{\text{tac}},\; \mathbf{t}_{\text{home}},\; \mathbf{t}_{\text{away}})
+$$
+
+where $f$ is a matchup function to be learned. Recommended simple form:
+
+$$
+f = \hat{d}_{\text{tac}} \times \text{sign}(\text{defencePressure}_{\text{home}} - \text{buildUpPlaySpeed}_{\text{away}})
+$$
+
+This captures the intuition that a high-pressing home team gains an edge against a slow-building away team.
+
+$\beta_{\text{tac}}$ is a small scalar tuned on validation (recommended search range: $[-0.02, 0.02]$).
+
+### 19.5 Configuration
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `tactical_covariate_enabled` | `false` | Toggle |
+| `tactical_beta` | 0.0 | Matchup adjustment; tune on validation |
+
+### 19.6 Scope and limitations
+
+- Only applicable to teams present in `Team_Attributes.csv`. If a team has no tactical data, $\beta_{\text{tac}}$ contribution is zero for that match.
+- Tactical attributes are updated infrequently (a few times per season), so this captures **strategic identity** rather than match-by-match form.
+- This extension is **prediction-layer only** — it does not affect stored ratings.
+
+---
+
+## 20) Extension 6: Match-dominance weighting
+
+### 20.1 Motivation
+
+Not all wins are equally informative. A team that wins 1--0 with 30% possession and 2 shots on target against 15 shots likely "got lucky." A team that wins 1--0 with 70% possession and 12 shots dominated but was clinical. The baseline treats both identically.
+
+The dataset provides match statistics (`shoton`, `shotoff`, `possession_home`, `possession_away`, `cross`, `corner`) that can quantify how **dominant** a team was, independent of the scoreline. This dominance signal can weight the **confidence** the rating system places in a result.
+
+### 20.2 Dominance index
+
+Define a per-team **dominance index** $D$ for the home side:
+
+$$
+D_{\text{home}} = w_1\,\frac{\text{possession\_home}}{100} + w_2\,\frac{\text{shoton\_diff}}{\text{shoton\_total} + \epsilon} + w_3\,\frac{\text{corner\_diff}}{\text{corner\_total} + \epsilon}
+$$
+
+where:
+
+- $\text{shoton\_diff} = \text{shoton\_home} - \text{shoton\_away}$ (requires splitting the match-level statistic; see Section 20.3)
+- $\text{corner\_diff}, \text{corner\_total}$ similarly
+- $w_1, w_2, w_3$ are mixing weights summing to 1
+- $\epsilon = 1$ to avoid division by zero
+
+$D_{\text{home}} \in (-1, 1)$ approximately; positive means home dominated.
+
+### 20.3 Splitting match-level statistics
+
+**Important data note:** The `shoton`, `shotoff`, `cross`, `corner` columns in this dataset appear to be **match-level totals** (i.e., combined for both teams or for one side — this must be verified during implementation). If they are combined totals, they can still be used with possession as a proxy split:
+
+$$
+\text{shoton\_home} \approx \text{shoton} \times \frac{\text{possession\_home}}{100}, \quad \text{shoton\_away} \approx \text{shoton} \times \frac{\text{possession\_away}}{100}
+$$
+
+If the columns turn out to be home-only totals (verify by correlation with goals), use them directly and compute differences against averages.
+
+### 20.4 Result-confidence weight
+
+Compute a **result-confidence weight** $\omega \in [\omega_{\min}, \omega_{\max}]$:
+
+$$
+\omega = 1 + \kappa \cdot \text{sign}(\tilde{S}_{\text{home}} - 0.5) \cdot D_{\text{home}}
+$$
+
+Interpretation:
+
+- If a team won **and** dominated ($\tilde{S}>0.5$, $D>0$): $\omega > 1$ (upweight the result — it's more reliable).
+- If a team won **but** was dominated ($\tilde{S}>0.5$, $D<0$): $\omega < 1$ (downweight — likely lucky).
+- Draws are not modulated (sign = 0).
+
+Clamp: $\omega \in [0.5, 1.5]$ to prevent extreme weights.
+
+$\kappa > 0$ controls sensitivity. Default: $\kappa = 0.3$.
+
+### 20.5 Where $\omega$ enters the algorithm
+
+$\omega$ acts as a **per-game weight** multiplier, exactly like $w_{ij}$ in Section 2.4:
+
+- Glicko-1: multiply the game's contribution in $d^2$ and the rating-change sum by $\omega$.
+- Glicko-2: multiply the game's contribution in $v$ and $\Delta$ by $\omega$.
+
+If Extension 4 (position weights) is also active in player mode, the total weight becomes $w_{ij} \times \omega$.
+
+### 20.6 Configuration
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `dominance_weighting_enabled` | `false` | Toggle |
+| `dominance_kappa` | 0.3 | Sensitivity; tune on validation |
+| `dominance_w1` | 0.5 | Possession weight |
+| `dominance_w2` | 0.35 | Shots-on-target weight |
+| `dominance_w3` | 0.15 | Corner weight |
+
+### 20.7 Caution
+
+This extension **uses post-match data** (possession, shots) to adjust rating updates. This means ratings depend on in-match statistics, not just outcomes. This is a philosophical departure from pure Glicko (which uses only outcomes). Document this choice explicitly. At prediction time, $\omega$ is not available (future match hasn't happened), so predictions use $\omega=1$. The weighting affects only how much the system **learns** from each result.
+
+---
+
+## 21) Extension 7: Age-based volatility initialization (player mode)
+
+### 21.1 Motivation
+
+A 19-year-old academy graduate's skill trajectory is far more uncertain than a 30-year-old established international's. The baseline gives all new players the same $\sigma = 0.06$ (Glicko-2) or the same RD (Glicko-1). `Player.csv` contains `birthday`, enabling age-based volatility priors.
+
+### 21.2 Age computation
+
+At first-appearance date $d$ for a player with birthday $b$:
+
+$$
+\text{age} = \frac{d - b}{365.25}
+$$
+
+### 21.3 Age-dependent initial volatility (Glicko-2)
+
+$$
+\sigma_{\text{init}}(\text{age}) = \sigma_{\text{base}} + \sigma_{\text{age\_adj}} \cdot \max(0,\; \text{age\_pivot} - \text{age}) / \text{age\_pivot}
+$$
+
+| Parameter | Default | Rationale |
+|---|---|---|
+| `age_volatility_enabled` | `false` | Toggle |
+| `sigma_base` | 0.06 | Standard volatility |
+| `sigma_age_adj` | 0.02 | Extra volatility for youngest players |
+| `age_pivot` | 24 | Age below which volatility is elevated |
+
+Example: A 19-year-old gets $\sigma = 0.06 + 0.02 \times (24-19)/24 \approx 0.064$. A 28-year-old gets $\sigma = 0.06$ (no adjustment).
+
+### 21.4 Age-dependent initial RD (Glicko-1)
+
+Similarly, for Glicko-1:
+
+$$
+RD_{\text{init}}(\text{age}) = RD_{\text{base}} + RD_{\text{age\_adj}} \cdot \max(0,\; \text{age\_pivot} - \text{age}) / \text{age\_pivot}
+$$
+
+with $RD_{\text{base}} = 200$ (if FIFA prior is active) or $350$ (if not), and $RD_{\text{age\_adj}} = 50$.
+
+### 21.5 Interaction with Extension 3
+
+If both FIFA priors and age volatility are active, apply both: FIFA sets $R_{\text{init}}$, age sets $\sigma_{\text{init}}$ (or $RD_{\text{init}}$). A young player with a high FIFA rating gets a strong prior mean but high uncertainty — appropriate for a talented but unproven player.
+
+---
+
+## 22) V2 configuration summary
+
+All V2 parameters in one place, extending Section 4.
+
+### 22.1 Extension toggles
+
+| Parameter | Type | Default |
+|---|---|---|
+| `mov_enabled` | bool | `false` |
+| `mov_lambda` | float | 0.7 |
+| `market_benchmark_enabled` | bool | `true` |
+| `market_bookmakers` | list | `["B365", "WH", "VC"]` |
+| `market_draw_model_enabled` | bool | `false` |
+| `market_ensemble_enabled` | bool | `false` |
+| `market_ensemble_alpha` | float | 0.5 |
+| `fifa_prior_enabled` | bool | `false` |
+| `fifa_gamma` | float | 10 |
+| `fifa_F_center` | float | 67 |
+| `fifa_initial_RD` | float | 200 |
+| `position_weights_enabled` | bool | `false` |
+| `position_alpha_gk` | float | 0.5 |
+| `position_alpha_def` | float | 1.0 |
+| `position_alpha_mid` | float | 1.2 |
+| `position_alpha_fwd` | float | 1.3 |
+| `tactical_covariate_enabled` | bool | `false` |
+| `tactical_beta` | float | 0.0 |
+| `dominance_weighting_enabled` | bool | `false` |
+| `dominance_kappa` | float | 0.3 |
+| `age_volatility_enabled` | bool | `false` |
+| `sigma_age_adj` | float | 0.02 |
+| `age_pivot` | float | 24 |
+
+### 22.2 Recommended V2 baseline configuration
+
+For a first V2 system on Premier League data, enable incrementally:
+
+1. **Start with V1 baseline** (team mode, Glicko-2, per_match, $H=60$, $\tau=0.5$).
+2. **Add market benchmark** (`market_benchmark_enabled = true`) — zero cost, immediate evaluation value.
+3. **Add margin-of-victory** (`mov_enabled = true`, $\lambda = 0.7$) — highest expected improvement.
+4. **Add market-calibrated draw model** (`market_draw_model_enabled = true`) — if 1X2 probabilities are needed.
+5. **Add remaining extensions** one at a time, measuring Brier score lift at each step.
+
+---
+
+## 23) V2 evaluation framework
+
+### 23.1 Extended metrics
+
+In addition to the V1 metrics (Section 10.2), V2 requires:
+
+| Metric | What it measures | When to use |
+|---|---|---|
+| Brier score (expected score) | $(S - E)^2$ averaged | Always |
+| Multiclass log loss | $-\sum_k y_k \ln p_k$ over {H,D,A} | If 1X2 model enabled |
+| Brier skill score (BSS) | $1 - \text{BS}_{\text{model}} / \text{BS}_{\text{reference}}$ | Compare against market benchmark |
+| Calibration plot | Binned predicted $E$ vs. empirical $\bar{S}$ | Always |
+| Market delta | $\text{BS}_{\text{glicko}} - \text{BS}_{\text{market}}$ | Always (measures gap to market) |
+
+### 23.2 Ablation protocol
+
+Each V2 extension must be evaluated in isolation and in combination:
+
+1. V1 baseline (no extensions).
+2. V1 + Ext $k$ (one extension at a time).
+3. V1 + all enabled extensions.
+
+Report $\Delta\text{BS} = \text{BS}_{\text{extended}} - \text{BS}_{\text{baseline}}$ for each. Negative $\Delta\text{BS}$ = improvement.
+
+### 23.3 Predicting with V2 extensions at match time
+
+At prediction time for a new match, the available information is:
+
+| Extension | Available at prediction time? | How used |
+|---|---|---|
+| Ext 1 (MOV) | No (goals not yet known) | Prediction uses standard $E$; MOV only affects the update |
+| Ext 2 (Market) | Yes (odds published pre-match) | Benchmark or ensemble |
+| Ext 3 (FIFA prior) | Yes (attributes known pre-match) | Reflected in current ratings |
+| Ext 4 (Position weights) | Yes (lineup known pre-match) | Reflected in current ratings |
+| Ext 5 (Tactical) | Yes (tactical profile known) | Covariate adjustment to $E$ |
+| Ext 6 (Dominance) | No (stats not yet known) | Only affects the update, not prediction |
+| Ext 7 (Age volatility) | Yes (age known) | Reflected in current $\sigma / RD$ |
+
+---
+
+## 24) V2 predictions storage (updated)
+
+Extend `predictions.csv` from Section 9.3 with:
+
+- `home_E` (Glicko prediction, possibly with home advantage and tactical covariate)
+- `market_home_prob`, `market_draw_prob`, `market_away_prob` (if market benchmark enabled)
+- `market_home_E` (market-implied expected score)
+- `draw_prob_model` (if market-calibrated draw model enabled)
+- `home_win_prob`, `away_win_prob` (if draw model enabled)
+- `blend_home_E` (if ensemble enabled)
+- `mov_S_home` (the $\tilde{S}$ used for update, for diagnostics)
+- `dominance_omega` (the result-confidence weight used, for diagnostics)
+
+---
+
+## 25) V2 implementation checklist
+
+Extends the V1 checklist (Section 13):
+
+- [ ] Implement betting odds parser: normalize odds to probabilities, compute consensus.
+- [ ] Add market expected score to evaluation pipeline (always-on benchmark).
+- [ ] Implement MOV sigmoid mapping; verify $\lambda\to\infty$ recovers V1 behavior.
+- [ ] Implement FIFA attribute lookup with date filtering (no future leakage).
+- [ ] Implement position classifier from X/Y coordinates.
+- [ ] Implement position-based weight normalization.
+- [ ] Implement tactical feature extraction with most-recent-before-date lookup.
+- [ ] Implement dominance index computation from possession and match statistics.
+- [ ] Implement result-confidence weight $\omega$ and verify clamping.
+- [ ] Implement age-based volatility initialization.
+- [ ] Add ablation framework: toggle extensions independently, report $\Delta\text{BS}$.
+- [ ] Verify that all data lookups respect chronological ordering (no leakage).
+- [ ] Export extended predictions CSV with all V2 diagnostic columns.
