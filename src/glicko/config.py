@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Literal, Sequence
+
+RatingSystem = Literal["glicko1", "glicko2"]
+RatingMode = Literal["team", "player", "hybrid"]
+PeriodMode = Literal["per_match", "per_stage", "weekly"]
+VolatilityFailPolicy = Literal["raise", "keep_sigma"]
+
+
+@dataclass(frozen=True, slots=True)
+class GlickoConfig:
+    """Single configuration contract for the entire pipeline.
+
+    The intent is to keep config *explicit* and *validated*.
+
+    Notes (spec-aligned):
+    - Home advantage affects predictions only; stored ratings are neutral-venue.
+    - Update-time extensions must not affect prediction-time features.
+    """
+
+    # --- high-level modes ---
+    rating_system: RatingSystem = "glicko2"
+    rating_mode: RatingMode = "team"
+    period_mode: PeriodMode = "per_match"
+
+    # --- common core ---
+    initial_R: float = 1500.0
+    initial_RD: float = 350.0
+    rd_max: float = 350.0
+    home_advantage_R: float = 0.0
+
+    # --- Glicko-1 ---
+    # q is computed as ln(10)/400 and exposed as a property.
+    c: float | None = None
+
+    # --- Glicko-2 ---
+    scale: float = 173.7178
+    initial_sigma: float = 0.06
+    tau: float = 0.5
+    epsilon: float = 1e-6
+    max_iter: int = 100
+    volatility_fail_policy: VolatilityFailPolicy = "keep_sigma"
+
+    # --- V2 toggles (extensions) ---
+    mov_enabled: bool = False
+    mov_lambda: float = 0.7
+
+    market_benchmark_enabled: bool = False
+    market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
+
+    fifa_prior_enabled: bool = False
+    fifa_gamma: float = 1.0
+    fifa_F_center: float = 1500.0
+    fifa_initial_RD: float = 150.0
+
+    position_weights_enabled: bool = False
+    # Placeholder knobs for later (kept generic per plan):
+    position_alpha_gk: float = 1.0
+    position_alpha_def: float = 1.0
+    position_alpha_mid: float = 1.0
+    position_alpha_fwd: float = 1.0
+
+    age_volatility_enabled: bool = False
+    sigma_age_adj: float = 0.0
+    age_pivot: float = 27.0
+
+    tactical_covariate_enabled: bool = False
+    tactical_beta: float = 0.0
+
+    dominance_weighting_enabled: bool = False
+    dominance_kappa: float = 0.0
+    dominance_w1: float = 1.0
+    dominance_w2: float = 1.0
+    dominance_w3: float = 1.0
+
+    @property
+    def q(self) -> float:
+        """Glicko-1 constant q = ln(10) / 400."""
+        return math.log(10.0) / 400.0
+
+    def validate(self) -> None:
+        """Raise ValueError with a clear message if config is invalid."""
+        if self.rating_system not in ("glicko1", "glicko2"):
+            raise ValueError(f"rating_system must be 'glicko1' or 'glicko2', got {self.rating_system!r}")
+
+        if self.rating_mode not in ("team", "player", "hybrid"):
+            raise ValueError(f"rating_mode must be 'team'|'player'|'hybrid', got {self.rating_mode!r}")
+
+        if self.period_mode not in ("per_match", "per_stage", "weekly"):
+            raise ValueError(f"period_mode must be 'per_match'|'per_stage'|'weekly', got {self.period_mode!r}")
+
+        for name, val in (
+            ("initial_R", self.initial_R),
+            ("initial_RD", self.initial_RD),
+            ("rd_max", self.rd_max),
+            ("home_advantage_R", self.home_advantage_R),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite, got {val!r}")
+
+        if self.initial_RD <= 0:
+            raise ValueError(f"initial_RD must be > 0, got {self.initial_RD}")
+        if self.rd_max <= 0:
+            raise ValueError(f"rd_max must be > 0, got {self.rd_max}")
+        if self.initial_RD > self.rd_max:
+            raise ValueError(
+                f"initial_RD must be <= rd_max (cap), got initial_RD={self.initial_RD}, rd_max={self.rd_max}"
+            )
+
+        # Glicko-1 requirements
+        if self.rating_system == "glicko1":
+            if self.c is None:
+                raise ValueError("Glicko-1 requires c (RD inflation constant) to be set")
+            if not math.isfinite(self.c) or self.c <= 0:
+                raise ValueError(f"c must be finite and > 0 for Glicko-1, got {self.c!r}")
+
+        # Glicko-2 requirements
+        if self.rating_system == "glicko2":
+            if self.scale <= 0 or not math.isfinite(self.scale):
+                raise ValueError(f"scale must be finite and > 0, got {self.scale!r}")
+            if self.initial_sigma <= 0 or not math.isfinite(self.initial_sigma):
+                raise ValueError(f"initial_sigma must be finite and > 0, got {self.initial_sigma!r}")
+            if self.tau <= 0 or not math.isfinite(self.tau):
+                raise ValueError(f"tau must be finite and > 0, got {self.tau!r}")
+            if self.epsilon <= 0 or not math.isfinite(self.epsilon):
+                raise ValueError(f"epsilon must be finite and > 0, got {self.epsilon!r}")
+            if self.max_iter <= 0:
+                raise ValueError(f"max_iter must be > 0, got {self.max_iter!r}")
+            if self.volatility_fail_policy not in ("raise", "keep_sigma"):
+                raise ValueError(
+                    f"volatility_fail_policy must be 'raise'|'keep_sigma', got {self.volatility_fail_policy!r}"
+                )
+
+        # Extension validation
+        if self.mov_enabled:
+            if self.mov_lambda <= 0 or not math.isfinite(self.mov_lambda):
+                raise ValueError(f"mov_lambda must be finite and > 0, got {self.mov_lambda!r}")
+
+        if self.market_benchmark_enabled:
+            if len(self.market_bookmakers) == 0:
+                raise ValueError("market_bookmakers must be a non-empty list/tuple when market_benchmark_enabled")
+
+        if self.position_weights_enabled and self.rating_mode not in ("player", "hybrid"):
+            raise ValueError("position_weights_enabled requires rating_mode == 'player' or 'hybrid'")
+
+        if self.fifa_prior_enabled:
+            if self.fifa_initial_RD <= 0 or not math.isfinite(self.fifa_initial_RD):
+                raise ValueError(f"fifa_initial_RD must be finite and > 0, got {self.fifa_initial_RD!r}")
+
+    def __post_init__(self) -> None:
+        # dataclass(frozen=True) => object is immutable; validate at construction time.
+        self.validate()
