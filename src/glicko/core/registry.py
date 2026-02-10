@@ -1,6 +1,81 @@
-"""Entity registry.
+import pandas as pd
+from typing import Dict, Optional
+from glicko.types import EntityKey, EntityState
+from glicko.config import GlickoConfig
+from glicko.extensions.fifa import PlayerAttributesLookup
+from glicko.extensions.age import PlayerLookup, calculate_age
 
-To be implemented per `implementationplan.md` §5.
-"""
+class EntityRegistry:
+    """
+    Registry for managing entity states (ratings, RD, volatility).
+    Handles initialization policies including V2 extensions.
+    """
 
-# Placeholder module; will be implemented next.
+    def __init__(
+        self,
+        config: GlickoConfig,
+        fifa_lookup: Optional[PlayerAttributesLookup] = None,
+        age_lookup: Optional[PlayerLookup] = None,
+    ):
+        self.config = config
+        self.fifa_lookup = fifa_lookup
+        self.age_lookup = age_lookup
+        self._states: Dict[EntityKey, EntityState] = {}
+
+    def get_or_create(self, key: EntityKey, match_date: pd.Timestamp) -> EntityState:
+        """
+        Retrieves the current state for an entity or creates it with initial values.
+        """
+        if key in self._states:
+            return self._states[key]
+
+        # Initialize new entity
+        state = self._initialize_entity(key, match_date)
+        self._states[key] = state
+        return state
+
+    def _initialize_entity(self, key: EntityKey, match_date: pd.Timestamp) -> EntityState:
+        entity_type, entity_id = key
+        
+        # Base defaults from config
+        r = self.config.initial_R
+        rd = self.config.initial_RD
+        sigma = self.config.initial_sigma
+
+        # Apply V2 Extensions for players
+        if entity_type == "player":
+            # Extension 3: FIFA-informed priors
+            if self.config.fifa_prior_enabled and self.fifa_lookup:
+                overall = self.fifa_lookup.get_overall_rating(entity_id, match_date)
+                if overall is not None:
+                    # R_init = F_center + gamma * (FIFA - 60)
+                    r = self.config.fifa_F_center + self.config.fifa_gamma * (overall - 60)
+                    rd = self.config.fifa_initial_RD
+
+            # Extension 7: Age-based volatility
+            if self.config.age_volatility_enabled and self.age_lookup:
+                birthday = self.age_lookup.get_birthday(entity_id)
+                if birthday is not None:
+                    age = calculate_age(birthday, match_date)
+                    if age is not None:
+                        # sigma_init = sigma_base + sigma_age_adj * (Age - age_pivot)
+                        sigma = self.config.initial_sigma + self.config.sigma_age_adj * (age - self.config.age_pivot)
+
+        return EntityState(
+            R=float(r),
+            RD=float(rd),
+            sigma=float(sigma),
+            last_active_period=0, # Initialized before first match
+        )
+
+    def get(self, key: EntityKey) -> Optional[EntityState]:
+        """Returns the state for a key if it exists."""
+        return self._states.get(key)
+
+    def keys(self):
+        """Returns all registered entity keys."""
+        return self._states.keys()
+
+    def snapshot(self) -> Dict[EntityKey, EntityState]:
+        """Returns a copy of the current registry state."""
+        return {k: v.copy() for k, v in self._states.items()}
