@@ -34,7 +34,7 @@ class GlickoConfig:
 
     # --- Glicko-1 ---
     # q is computed as ln(10)/400 and exposed as a property.
-    c: float | None = None
+    c: float | None = None # float | None mean c can be left unset (None) if using Glicko-2, but must be set for Glicko-1. Validation will enforce this.
 
     # --- Glicko-2 ---
     scale: float = 173.7178
@@ -52,29 +52,28 @@ class GlickoConfig:
     market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
 
     fifa_prior_enabled: bool = False
-    fifa_gamma: float = 1.0
+    fifa_gamma: float = 10.0
     fifa_F_center: float = 1500.0
-    fifa_initial_RD: float = 150.0
+    fifa_initial_RD: float = 200.0
 
     position_weights_enabled: bool = False
-    # Placeholder knobs for later (kept generic per plan):
-    position_alpha_gk: float = 1.0
+    position_alpha_gk: float = 0.5
     position_alpha_def: float = 1.0
-    position_alpha_mid: float = 1.0
-    position_alpha_fwd: float = 1.0
+    position_alpha_mid: float = 1.2
+    position_alpha_fwd: float = 1.3
 
     age_volatility_enabled: bool = False
-    sigma_age_adj: float = 0.0
-    age_pivot: float = 27.0
+    sigma_age_adj: float = 0.02
+    age_pivot: float = 24.0
 
     tactical_covariate_enabled: bool = False
     tactical_beta: float = 0.0
 
     dominance_weighting_enabled: bool = False
-    dominance_kappa: float = 0.0
-    dominance_w1: float = 1.0
-    dominance_w2: float = 1.0
-    dominance_w3: float = 1.0
+    dominance_kappa: float = 0.3
+    dominance_w1: float = 0.5
+    dominance_w2: float = 0.35
+    dominance_w3: float = 0.15
 
     @property
     def q(self) -> float:

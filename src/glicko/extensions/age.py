@@ -1,22 +1,105 @@
-import pandas as pd
+"""Extension: age-based volatility / RD adjustments.
+
+Implementation plan: `implementationplan.md` §13.5.
+
+This module provides:
+- Lookups for player birthdays.
+- Utility functions to compute age.
+- Simple adjustment functions for initial sigma (Glicko-2) and RD (Glicko-1).
+
+By default, these adjustments are optional and should be used only when the
+corresponding config toggles are enabled.
+"""
+
+from __future__ import annotations
+
+import math
 from typing import Optional
+
+import pandas as pd
+
 
 class PlayerLookup:
     """Lookup for player personal data (birthday) from Player.csv."""
 
     def __init__(self, csv_path: str):
         self.df = pd.read_csv(csv_path)
-        self.df["birthday"] = pd.to_datetime(self.df["birthday"])
-        # Create a fast lookup dictionary
-        self._birthday_map = self.df.set_index("player_api_id")["birthday"].to_dict()
+        if "birthday" in self.df.columns:
+            self.df["birthday"] = pd.to_datetime(self.df["birthday"], errors="coerce")
+        # Create a fast lookup dictionary (dropping missing birthdays).
+        if "player_api_id" in self.df.columns and "birthday" in self.df.columns:
+            self._birthday_map = (
+                self.df.dropna(subset=["player_api_id"])  # type: ignore[arg-type]
+                .set_index("player_api_id")["birthday"]
+                .to_dict()
+            )
+        else:
+            self._birthday_map = {}
 
     def get_birthday(self, player_id: int) -> Optional[pd.Timestamp]:
-        """Returns the birthday of a player."""
-        return self._birthday_map.get(player_id)
+        """Return the birthday for a player, if available."""
+        b = self._birthday_map.get(int(player_id))
+        return b if isinstance(b, pd.Timestamp) and not pd.isna(b) else None
 
-def calculate_age(birthday: pd.Timestamp, reference_date: pd.Timestamp) -> float:
-    """Calculates age in years at a reference date."""
-    if birthday is None:
+
+def age_years(birthday: pd.Timestamp | None, match_date: pd.Timestamp) -> float | None:
+    """Compute age in years at match_date."""
+    if birthday is None or pd.isna(birthday):
         return None
-    # Simple year-based calculation is often enough for Glicko priors
-    return (reference_date - birthday).days / 365.25
+    match_date = pd.to_datetime(match_date, errors="coerce")
+    if pd.isna(match_date):
+        return None
+    return float((match_date - birthday).days) / 365.25
+
+
+def calculate_age(birthday: pd.Timestamp | None, reference_date: pd.Timestamp) -> float | None:
+    """Backward-compatible alias used by existing tests."""
+    return age_years(birthday, reference_date)
+
+
+def age_adjusted_sigma(
+    *,
+    base_sigma: float,
+    age: float | None,
+    sigma_age_adj: float,
+    age_pivot: float,
+    min_sigma: float = 1e-6,
+) -> float:
+    """Adjust initial sigma based on age.
+
+    A simple linear rule:
+        sigma = base_sigma + sigma_age_adj * (age - age_pivot)
+
+    Clamped to be strictly positive.
+"""
+    if age is None or not math.isfinite(float(age)):
+        return float(base_sigma)
+    out = float(base_sigma) + float(sigma_age_adj) * (float(age) - float(age_pivot))
+    if not math.isfinite(out):
+        return float(base_sigma)
+    return float(max(float(min_sigma), out))
+
+
+def age_adjusted_RD(
+    *,
+    base_RD: float,
+    age: float | None,
+    rd_age_adj: float = 0.0,
+    age_pivot: float = 27.0,
+    min_RD: float = 1.0,
+    max_RD: float | None = None,
+) -> float:
+    """Adjust initial RD based on age (optional).
+
+    Not currently wired into config (kept as a helper for future experiments).
+"""
+    if age is None or not math.isfinite(float(age)):
+        out = float(base_RD)
+    else:
+        out = float(base_RD) + float(rd_age_adj) * (float(age) - float(age_pivot))
+    if not math.isfinite(out):
+        out = float(base_RD)
+    out = max(float(min_RD), out)
+    if max_RD is not None:
+        out = min(float(max_RD), out)
+    return float(out)

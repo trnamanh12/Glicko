@@ -1,0 +1,53 @@
+import pandas as pd
+
+from glicko.config import GlickoConfig
+from glicko.eval.ablation import run_ablation
+from glicko.eval.backtest import run_backtest
+
+
+def _tiny_matches_df() -> pd.DataFrame:
+	# Two matches, two teams, chronological order.
+	# Match 1: team 1 beats team 2
+	# Match 2: team 2 draws team 1
+	return pd.DataFrame(
+		{
+			"match_id": [1, 2],
+			"date": ["2020-01-01", "2020-01-08"],
+			"season": ["2019/2020", "2019/2020"],
+			"stage": [1, 2],
+			"home_team_id": [1, 2],
+			"away_team_id": [2, 1],
+			"home_goals": [1, 0],
+			"away_goals": [0, 0],
+			"S_home": [1.0, 0.5],
+		}
+	)
+
+
+def test_run_backtest_returns_expected_keys_and_lengths_glicko2():
+	cfg = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
+	res = run_backtest(_tiny_matches_df(), cfg, return_predictions=True)
+	assert set(["brier", "n_predictions", "config"]).issubset(res.keys())
+	assert res["n_predictions"] == 2
+	pred = res["predictions"]
+	assert len(pred) == 2
+	assert set(["match_id", "home_E", "S_home", "period_index"]).issubset(pred.columns)
+
+
+def test_run_ablation_returns_table_with_baseline_and_delta():
+	base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
+	variants = {
+		"ha_60": GlickoConfig(
+			rating_system="glicko2",
+			rating_mode="team",
+			period_mode="per_match",
+			home_advantage_R=60.0,
+		),
+	}
+	tab = run_ablation(_tiny_matches_df(), base, variants, include_baseline=True)
+	assert "baseline" in set(tab["name"])
+	assert "ha_60" in set(tab["name"])
+	assert set(["brier", "delta_vs_baseline", "n_predictions"]).issubset(tab.columns)
+	# baseline row delta should be 0
+	baseline_row = tab.loc[tab["name"] == "baseline"].iloc[0]
+	assert float(baseline_row["delta_vs_baseline"]) == 0.0

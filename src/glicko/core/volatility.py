@@ -91,10 +91,10 @@ def solve_sigma_prime(
 	if delta * delta > (phi * phi + v):
 		B = math.log(delta * delta - phi * phi - v)
 	else:
+		# Canonical Glicko-2 (spec §6.6): step down until f(B) becomes non-negative.
+		# This produces a bracket for the root with the initial A=a.
 		k = 1
 		B = a - k * tau
-		# Canonical Glicko-2: step down until f(B) becomes non-negative.
-		# (I.e., while f(B) < 0, keep stepping.)
 		while _f(x=B, phi=phi, v=v, delta=delta, a=a, tau=tau) < 0.0 and k < 1000:
 			k += 1
 			B = a - k * tau

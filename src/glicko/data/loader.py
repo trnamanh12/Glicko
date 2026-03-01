@@ -57,5 +57,16 @@ def extract_lineup_ids(row: pd.Series, side: Literal["home", "away"]) -> list[in
         if col in row:
             val = row[col]
             if pd.notna(val):
-                player_ids.append(int(val))
+                # The dataset may store IDs as floats like 30726.0.
+                try:
+                    v = float(val)
+                except Exception:
+                    continue
+                if not pd.notna(v):
+                    continue
+                as_int = int(v)
+                # Guard against malformed non-integer floats.
+                if abs(v - as_int) > 1e-6:
+                    continue
+                player_ids.append(as_int)
     return sorted(list(set(player_ids)))

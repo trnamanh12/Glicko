@@ -30,7 +30,7 @@ def test_registry_fifa_priors(tmp_path):
     
     # R = 1200 + 2 * (80 - 60) = 1200 + 40 = 1240
     assert state.R == 1240.0
-    assert state.RD == 150.0 # Default fifa_initial_RD
+    assert state.RD == 200.0 # Default fifa_initial_RD
 
 def test_registry_age_volatility(tmp_path):
     csv_file = tmp_path / "player.csv"

@@ -36,8 +36,8 @@ class Game:
     Must carry opponent snapshot rating state and the update score term S.
     """
 
-    opp_key: EntityKey
-    opp_R: float
+    opp_key: EntityKey # (e.g., ("team", 42)) mean team with ID 42
+    opp_R: float # Opponent rating
     opp_RD: float
-    S: float
-    weight: float = 1.0
+    S: float # Score for this entity: 1=win, 0=loss, 0.5=draw
+    weight: float = 1.0 # Weight for this game within the period (default 1.0)

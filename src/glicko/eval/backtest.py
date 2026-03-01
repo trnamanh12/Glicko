@@ -1,6 +1,482 @@
 """Rolling-origin backtest.
 
-To be implemented per `implementationplan.md` §12.
+Implements spec-aligned rolling-origin backtest:
+
+- Deterministic chronology via periodization + stable sorting.
+- Predict using pre-period snapshot (incl. inactivity uncertainty growth).
+- Update ratings in batch per rating period (simultaneous updates).
+- Evaluate using Brier score on *discrete* S in {0, 0.5, 1}.
+
+Supports:
+- Team mode: 2 Game objects per match (home team vs away team).
+- Player mode: up to 22 Game objects per match (each player vs opposing team).
+  Uses team ratings as opponent aggregate (Spec §2.4 Option A).
+  Optionally applies position-based weights (Spec §18).
+- Hybrid mode: team + player entities updated in parallel.
+  Prediction uses team ratings; player ratings updated alongside.
 """
 
-# Placeholder module; will be implemented next.
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from glicko.config import GlickoConfig
+from glicko.core.glicko1 import glicko1_period_update, inflate_rd_glicko1
+from glicko.core.glicko2 import glicko2_period_update, to_mu_phi, to_R_RD
+from glicko.core.periodization import assign_period_index, compute_period_key
+from glicko.core.predict import predict_home_E
+from glicko.core.registry import EntityRegistry
+from glicko.data.loader import extract_lineup_ids
+from glicko.eval.metrics import brier_score_expected
+from glicko.extensions.dominance import compute_dominance_weight
+from glicko.extensions.market import consensus_market_probs, market_expected_score
+from glicko.extensions.mov import mov_S_tilde
+from glicko.extensions.positions import compute_position_weights
+from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
+from glicko.io.storage import write_current_ratings, write_predictions
+from glicko.types import EntityKey, EntityState, Game
+
+logger = logging.getLogger(__name__)
+
+
+def _require_cols(df: pd.DataFrame, cols: list[str]) -> None:
+	missing = [c for c in cols if c not in df.columns]
+	if missing:
+		raise ValueError(f"matches_df is missing required columns: {missing}")
+
+
+def _ensure_periodization(matches_df: pd.DataFrame, config: GlickoConfig) -> pd.DataFrame:
+	"""Ensure `period_key` and `period_index` exist and enforce deterministic sort."""
+	df = matches_df.copy()
+	if "period_key" not in df.columns:
+		df["period_key"] = compute_period_key(df, config.period_mode)
+	if "period_index" not in df.columns:
+		df = assign_period_index(df, period_key_col="period_key")
+	else:
+		# Still enforce spec ordering.
+		df = df.sort_values(["period_index", "date", "match_id"], kind="mergesort")
+	return df
+
+
+def _effective_state_for_period(
+	state: EntityState,
+	*,
+	config: GlickoConfig,
+	current_period: int,
+) -> EntityState:
+	"""Return a copy of `state` with inactivity uncertainty applied for this period.
+
+	This implements the spec's "inactivity growth" for *using* ratings at the
+	start of a rating period, without mutating the stored base state.
+
+	We intentionally do **not** update `last_active_period` here.
+	"""
+	eff = state.copy()
+	dt = int(current_period) - int(state.last_active_period)
+	if dt < 0:
+		dt = 0
+
+	if dt == 0:
+		return eff
+
+	if config.rating_system == "glicko1":
+		if config.c is None:
+			raise ValueError("Glicko-1 requires config.c")
+		eff.RD = float(inflate_rd_glicko1(eff.RD, config.c, dt, config.rd_max))
+		return eff
+
+	# Glicko-2: phi*(dt) = sqrt(phi^2 + dt*sigma^2), convert back.
+	mu, phi = to_mu_phi(eff.R, eff.RD, config.scale)
+	phi_star = float(np.sqrt(phi * phi + float(dt) * (float(eff.sigma) ** 2)))
+	R_new, RD_new = to_R_RD(mu, phi_star, config.scale)
+	eff.R = float(R_new)
+	eff.RD = float(RD_new)
+	return eff
+
+
+def _build_player_games(
+	row: pd.Series,
+	side: str,
+	*,
+	opp_team_key: EntityKey,
+	opp_team_eff: EntityState,
+	S_update: float,
+	omega: float,
+	config: GlickoConfig,
+	registry: EntityRegistry,
+	current_period: int,
+) -> dict[EntityKey, Game]:
+	"""Build per-player Game objects for one side of a match.
+
+	Each player plays one "game" against the opposing team's aggregate rating
+	(Spec §2.4 Option A). Weights sum to 1.0 per side.
+
+	Returns:
+		Mapping from player EntityKey to their Game object.
+	"""
+	player_ids = extract_lineup_ids(row, side)  # type: ignore[arg-type]
+	if not player_ids:
+		return {}
+
+	# Determine per-player weights.
+	if config.position_weights_enabled:
+		weights = compute_position_weights(row, side, config)  # type: ignore[arg-type]
+		# Fall back to uniform for any players not in the weights dict
+		# (e.g., if Y-coordinate data is missing for some).
+		for pid in player_ids:
+			if pid not in weights:
+				weights[pid] = 1.0 / len(player_ids)
+		# Re-normalize after adding any fallback entries.
+		total_w = sum(weights.get(pid, 0.0) for pid in player_ids)
+		if total_w > 0:
+			weights = {pid: weights.get(pid, 0.0) / total_w for pid in player_ids}
+		else:
+			weights = {pid: 1.0 / len(player_ids) for pid in player_ids}
+	else:
+		# Uniform 1/N (Spec §2.4).
+		n = len(player_ids)
+		weights = {pid: 1.0 / n for pid in player_ids}
+
+	result: dict[EntityKey, Game] = {}
+	for pid in player_ids:
+		p_key: EntityKey = ("player", pid)
+		# Ensure player entity exists in the registry.
+		if registry.get(p_key) is None:
+			p_state = registry.get_or_create(p_key, match_date=row["date"])
+			p_state.last_active_period = int(current_period)
+
+		player_weight = weights.get(pid, 1.0 / len(player_ids))
+		result[p_key] = Game(
+			opp_key=opp_team_key,
+			opp_R=float(opp_team_eff.R),
+			opp_RD=float(opp_team_eff.RD),
+			S=S_update,
+			weight=float(player_weight * omega),
+		)
+	return result
+
+
+def run_backtest(
+	matches_df: pd.DataFrame,
+	config: GlickoConfig,
+	*,
+	output_dir: str | Path | None = None,
+	return_predictions: bool = False,
+	team_attributes_csv: str | None = None,
+	player_csv: str | None = None,
+	player_attributes_csv: str | None = None,
+) -> dict[str, Any]:
+	"""Run a rolling-origin backtest.
+
+	The backtest is "online" at the rating-period level:
+	- For each period: predict all matches using a pre-period snapshot;
+	  then apply updates simultaneously.
+
+	Args:
+		matches_df: canonical match dataframe (can be raw loader output)
+		config: validated configuration
+		output_dir: if provided, write `predictions.csv` and `current_ratings.csv`
+		return_predictions: include predictions dataframe in the return dict
+		team_attributes_csv: path to Team_Attributes.csv for tactical lookup
+		player_csv: path to Player.csv for age lookup
+		player_attributes_csv: path to Player_Attributes.csv for FIFA lookup
+
+	Returns:
+		A dict with at least: brier, n_predictions, and config summary.
+	"""
+	_require_cols(
+		matches_df,
+		[
+			"match_id",
+			"date",
+			"season",
+			"stage",
+			"home_team_id",
+			"away_team_id",
+			"S_home",
+		],
+	)
+
+	is_player_mode = config.rating_mode in ("player", "hybrid")
+
+	df = matches_df.copy()
+	# Ensure stable dtypes.
+	df["match_id"] = df["match_id"].astype(int)
+	df["home_team_id"] = df["home_team_id"].astype(int)
+	df["away_team_id"] = df["away_team_id"].astype(int)
+	df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+	if "S_away" not in df.columns:
+		df["S_away"] = 1.0 - df["S_home"].astype(float)
+
+	# Deterministic chronology.
+	df = _ensure_periodization(df, config)
+
+	# --- Construct V2 extension lookups ---
+
+	# Tactical covariate (Spec §19).
+	tactical_lookup: TacticalLookup | None = None
+	if config.tactical_covariate_enabled:
+		if team_attributes_csv is not None:
+			tactical_lookup = TacticalLookup(team_attributes_csv)
+		else:
+			logger.warning(
+				"tactical_covariate_enabled=True but no team_attributes_csv provided; "
+				"tactical shift will be 0 for all matches."
+			)
+
+	# FIFA priors and age volatility lookups for player mode.
+	fifa_lookup = None
+	age_lookup = None
+	if is_player_mode:
+		if config.fifa_prior_enabled and player_attributes_csv is not None:
+			from glicko.extensions.fifa import PlayerAttributesLookup
+			fifa_lookup = PlayerAttributesLookup(player_attributes_csv)
+		if config.age_volatility_enabled and player_csv is not None:
+			from glicko.extensions.age import PlayerLookup
+			age_lookup = PlayerLookup(player_csv)
+
+	registry = EntityRegistry(config, fifa_lookup=fifa_lookup, age_lookup=age_lookup)
+	pred_rows: list[dict[str, Any]] = []
+
+	# Iterate rating periods in chronological order.
+	periods = df["period_index"].dropna().astype(int).unique().tolist()
+	periods.sort()
+
+	for t in periods:
+		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort")
+
+		# Ensure team entities exist before snapshotting.
+		for _, row in events_t.iterrows():
+			h_key: EntityKey = ("team", int(row["home_team_id"]))
+			a_key: EntityKey = ("team", int(row["away_team_id"]))
+			# Important: first appearance should not accumulate fictitious inactivity.
+			if registry.get(h_key) is None:
+				h_state = registry.get_or_create(h_key, match_date=row["date"])
+				h_state.last_active_period = int(t)
+			if registry.get(a_key) is None:
+				a_state = registry.get_or_create(a_key, match_date=row["date"])
+				a_state.last_active_period = int(t)
+
+		base_snapshot = registry.snapshot()
+		# Effective snapshot applies inactivity growth for *using* ratings at period start.
+		eff_snapshot: dict[EntityKey, EntityState] = {
+			k: _effective_state_for_period(v, config=config, current_period=int(t)) for k, v in base_snapshot.items()
+		}
+
+		games_by_entity: dict[EntityKey, list[Game]] = {}
+
+		# 1) Predict & build games for each match in this period.
+		for _, row in events_t.iterrows():
+			h_key = ("team", int(row["home_team_id"]))
+			a_key = ("team", int(row["away_team_id"]))
+			h_eff = eff_snapshot[h_key]
+			a_eff = eff_snapshot[a_key]
+
+			# Compute tactical shift (prediction-layer only, Spec §19).
+			tactical_delta_R = 0.0
+			if config.tactical_covariate_enabled:
+				tactical_delta_R = tactical_rating_shift_R(
+					home_team_id=int(row["home_team_id"]),
+					away_team_id=int(row["away_team_id"]),
+					match_date=row["date"],
+					lookup=tactical_lookup,
+					beta=config.tactical_beta,
+				)
+
+			# Prediction uses team ratings regardless of rating_mode (Spec §2.4).
+			effective_H = config.home_advantage_R + tactical_delta_R
+			home_E = predict_home_E(
+				rating_system=config.rating_system,
+				home_state=h_eff,
+				away_state=a_eff,
+				home_advantage_R=effective_H,
+				config=config,
+			)
+
+			pred_row: dict[str, Any] = {
+				"match_id": int(row["match_id"]),
+				"date": row["date"],
+				"season": str(row["season"]),
+				"stage": int(row["stage"]),
+				"home_team_id": int(row["home_team_id"]),
+				"away_team_id": int(row["away_team_id"]),
+				"period_index": int(t),
+				"home_E": float(home_E),
+				"S_home": float(row["S_home"]),
+			}
+
+			# Tactical diagnostic column.
+			if config.tactical_covariate_enabled:
+				pred_row["tactical_delta_R"] = float(tactical_delta_R)
+
+			# Optional: add market benchmark (pre-match) columns.
+			if config.market_benchmark_enabled:
+				pH, pD, pA = consensus_market_probs(row, list(config.market_bookmakers))
+				pred_row["market_pH"] = float(pH)
+				pred_row["market_pD"] = float(pD)
+				pred_row["market_pA"] = float(pA)
+				pred_row["market_home_E"] = float(market_expected_score(pH, pD))
+
+			pred_rows.append(pred_row)
+
+			# 2) Build per-entity games for this rating period.
+			# Update score term: discrete S by default, or MOV S~ if enabled.
+			if config.mov_enabled and ("home_goals" in row) and ("away_goals" in row):
+				S_home_update = float(mov_S_tilde(int(row["home_goals"]), int(row["away_goals"]), config.mov_lambda))
+				S_away_update = 1.0 - S_home_update
+			else:
+				S_home_update = float(row["S_home"])
+				S_away_update = float(row["S_away"])
+
+			# Update-time dominance weighting (confidence weight) if enabled.
+			omega = 1.0
+			if config.dominance_weighting_enabled:
+				omega = float(compute_dominance_weight(row, config, score_home=S_home_update))
+
+			# --- Team-mode games (always created for team and hybrid modes) ---
+			if config.rating_mode in ("team", "hybrid"):
+				games_by_entity.setdefault(h_key, []).append(
+					Game(
+						opp_key=a_key,
+						opp_R=float(a_eff.R),
+						opp_RD=float(a_eff.RD),
+						S=S_home_update,
+						weight=float(omega),
+					)
+				)
+				games_by_entity.setdefault(a_key, []).append(
+					Game(
+						opp_key=h_key,
+						opp_R=float(h_eff.R),
+						opp_RD=float(h_eff.RD),
+						S=S_away_update,
+						weight=float(omega),
+					)
+				)
+
+			# --- Player-mode games (Spec §2.4, §18) ---
+			if is_player_mode:
+				# Home players vs away team.
+				home_player_games = _build_player_games(
+					row, "home",
+					opp_team_key=a_key,
+					opp_team_eff=a_eff,
+					S_update=S_home_update,
+					omega=omega,
+					config=config,
+					registry=registry,
+					current_period=int(t),
+				)
+				for p_key, game in home_player_games.items():
+					games_by_entity.setdefault(p_key, []).append(game)
+
+				# Away players vs home team.
+				away_player_games = _build_player_games(
+					row, "away",
+					opp_team_key=h_key,
+					opp_team_eff=h_eff,
+					S_update=S_away_update,
+					omega=omega,
+					config=config,
+					registry=registry,
+					current_period=int(t),
+				)
+				for p_key, game in away_player_games.items():
+					games_by_entity.setdefault(p_key, []).append(game)
+
+		# Refresh snapshot for player entities created during game building.
+		if is_player_mode:
+			# We need effective states for newly-registered player entities too.
+			for key in list(games_by_entity.keys()):
+				if key not in eff_snapshot:
+					base_state = registry.get(key)
+					if base_state is not None:
+						base_snapshot[key] = base_state.copy()
+						eff_snapshot[key] = _effective_state_for_period(
+							base_state, config=config, current_period=int(t)
+						)
+
+		# 3) Compute updates from snapshot and apply simultaneously.
+		updates: dict[EntityKey, EntityState] = {}
+		for key, games in games_by_entity.items():
+			base_self = base_snapshot.get(key)
+			if base_self is None:
+				# Entity was just created this period; use its current state.
+				base_self = registry.get(key)
+				if base_self is None:
+					continue
+				base_self = base_self.copy()
+
+			if config.rating_system == "glicko1":
+				self_eff = eff_snapshot.get(key, base_self)
+				R_new, RD_new = glicko1_period_update(self_eff, games, config.q)
+				updates[key] = EntityState(
+					R=float(R_new),
+					RD=float(RD_new),
+					sigma=float(base_self.sigma),
+					last_active_period=int(t),
+				)
+			else:
+				R_new, RD_new, sigma_new = glicko2_period_update(
+					base_self,
+					games,
+					s=config.scale,
+					tau=config.tau,
+					epsilon=config.epsilon,
+					max_iter=config.max_iter,
+					fail_policy=config.volatility_fail_policy,
+					current_period=int(t),
+				)
+				updates[key] = EntityState(
+					R=float(R_new),
+					RD=float(RD_new),
+					sigma=float(sigma_new),
+					last_active_period=int(t),
+				)
+
+		# Apply updates.
+		for key, new_state in updates.items():
+			cur = registry.get(key)
+			if cur is None:
+				# Shouldn't happen, but keep it safe.
+				registry.get_or_create(key, match_date=pd.Timestamp.utcnow())
+				cur = registry.get(key)
+			assert cur is not None
+			cur.R = float(new_state.R)
+			cur.RD = float(new_state.RD)
+			cur.sigma = float(new_state.sigma)
+			cur.last_active_period = int(new_state.last_active_period)
+
+	pred_df = pd.DataFrame(pred_rows)
+	# Enforce deterministic output order.
+	pred_df = pred_df.sort_values(["date", "match_id"], kind="mergesort")
+
+	brier = brier_score_expected(pred_df["S_home"].to_numpy(), pred_df["home_E"].to_numpy())
+
+	artifacts: dict[str, str] = {}
+	if output_dir is not None:
+		out = Path(output_dir)
+		out.mkdir(parents=True, exist_ok=True)
+		pred_path = out / "predictions.csv"
+		ratings_path = out / "current_ratings.csv"
+		write_predictions(pred_df, str(pred_path))
+		write_current_ratings(registry, str(ratings_path))
+		artifacts["predictions_csv"] = str(pred_path)
+		artifacts["current_ratings_csv"] = str(ratings_path)
+
+	result: dict[str, Any] = {
+		"brier": float(brier),
+		"n_predictions": int(len(pred_df)),
+		"periods": int(len(periods)),
+		"artifacts": artifacts,
+		"config": asdict(config),
+	}
+	if return_predictions:
+		result["predictions"] = pred_df
+	return result

@@ -3,7 +3,7 @@ from typing import Dict, Optional
 from glicko.types import EntityKey, EntityState
 from glicko.config import GlickoConfig
 from glicko.extensions.fifa import PlayerAttributesLookup
-from glicko.extensions.age import PlayerLookup, calculate_age
+from glicko.extensions.age import PlayerLookup, age_adjusted_sigma, calculate_age
 
 class EntityRegistry:
     """
@@ -58,8 +58,12 @@ class EntityRegistry:
                 if birthday is not None:
                     age = calculate_age(birthday, match_date)
                     if age is not None:
-                        # sigma_init = sigma_base + sigma_age_adj * (Age - age_pivot)
-                        sigma = self.config.initial_sigma + self.config.sigma_age_adj * (age - self.config.age_pivot)
+                        sigma = age_adjusted_sigma(
+                            base_sigma=self.config.initial_sigma,
+                            age=age,
+                            sigma_age_adj=self.config.sigma_age_adj,
+                            age_pivot=self.config.age_pivot,
+                        )
 
         return EntityState(
             R=float(r),
