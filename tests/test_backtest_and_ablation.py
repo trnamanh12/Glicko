@@ -34,6 +34,35 @@ def test_run_backtest_returns_expected_keys_and_lengths_glicko2():
 	assert set(["match_id", "home_E", "S_home", "period_index"]).issubset(pred.columns)
 
 
+def test_form_extension_affects_later_match_only():
+	base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
+	with_form = GlickoConfig(
+		rating_system="glicko2",
+		rating_mode="team",
+		period_mode="per_match",
+		form_enabled=True,
+		form_rho=0.85,
+		form_beta_R=50.0,
+		form_residual_clip=5.0,
+	)
+
+	res0 = run_backtest(_tiny_matches_df(), base, return_predictions=True)
+	res1 = run_backtest(_tiny_matches_df(), with_form, return_predictions=True)
+	p0 = res0["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+	p1 = res1["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+	# Match 1: form is initially zero, so prediction should match baseline.
+	assert float(p1.loc[0, "match_id"]) == 1
+	assert abs(float(p1.loc[0, "home_E"]) - float(p0.loc[0, "home_E"])) < 1e-12
+
+	# Match 2: after match 1, team 1 should have positive form and team 2 negative,
+	# reducing home expectation for team 2 vs baseline.
+	assert float(p1.loc[1, "match_id"]) == 2
+	assert set(["home_E_base", "form_home", "form_away", "form_delta_R"]).issubset(p1.columns)
+	assert float(p1.loc[1, "home_E"]) < float(p1.loc[1, "home_E_base"])
+	assert float(p1.loc[1, "home_E"]) < float(p0.loc[1, "home_E"])
+
+
 def test_run_ablation_returns_table_with_baseline_and_delta():
 	base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
 	variants = {

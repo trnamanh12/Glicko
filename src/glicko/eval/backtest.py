@@ -35,6 +35,7 @@ from glicko.core.registry import EntityRegistry
 from glicko.data.loader import extract_lineup_ids
 from glicko.eval.metrics import brier_score_expected
 from glicko.extensions.dominance import compute_dominance_weight
+from glicko.extensions.form import FormTracker, standardized_residual
 from glicko.extensions.market import consensus_market_probs, market_expected_score
 from glicko.extensions.mov import mov_S_tilde
 from glicko.extensions.positions import compute_position_weights
@@ -168,6 +169,7 @@ def run_backtest(
 	*,
 	output_dir: str | Path | None = None,
 	return_predictions: bool = False,
+	include_historical_ratings: bool = False,
 	team_attributes_csv: str | None = None,
 	player_csv: str | None = None,
 	player_attributes_csv: str | None = None,
@@ -242,7 +244,14 @@ def run_backtest(
 			age_lookup = PlayerLookup(player_csv)
 
 	registry = EntityRegistry(config, fifa_lookup=fifa_lookup, age_lookup=age_lookup)
+	form_tracker: FormTracker | None = None
+	if config.form_enabled:
+		form_tracker = FormTracker(rho=float(config.form_rho), residual_clip=float(config.form_residual_clip))
+
 	pred_rows: list[dict[str, Any]] = []
+	historical_ratings: list[dict[str, Any]] = []
+	last_season: str | None = None
+	mid_season_applied: bool = False
 
 	# Iterate rating periods in chronological order.
 	periods = df["period_index"].dropna().astype(int).unique().tolist()
@@ -262,6 +271,37 @@ def run_backtest(
 			if registry.get(a_key) is None:
 				a_state = registry.get_or_create(a_key, match_date=row["date"])
 				a_state.last_active_period = int(t)
+
+		curr_season = str(events_t["season"].iloc[0])
+		curr_stage = int(events_t["stage"].iloc[0])
+
+		# Optional: reset form signal at season boundaries (avoid carrying "form"
+		# across long breaks).
+		if (
+			form_tracker is not None
+			and config.form_reset_on_season
+			and last_season is not None
+			and curr_season != last_season
+		):
+			form_tracker.reset_all()
+
+		if config.shock_enabled:
+			if last_season is not None and curr_season != last_season:
+				registry.apply_structural_shock(
+					decay_factor=config.shock_season_decay,
+					rd_boost=config.shock_season_rd_boost,
+					reset_sigma=config.shock_season_reset_sigma,
+				)
+				mid_season_applied = False
+			elif curr_stage >= config.shock_mid_stage and not mid_season_applied:
+				registry.apply_structural_shock(
+					decay_factor=config.shock_mid_decay,
+					rd_boost=config.shock_mid_rd_boost,
+					reset_sigma=config.shock_mid_reset_sigma,
+				)
+				mid_season_applied = True
+			
+		last_season = curr_season
 
 		base_snapshot = registry.snapshot()
 		# Effective snapshot applies inactivity growth for *using* ratings at period start.
@@ -290,14 +330,34 @@ def run_backtest(
 				)
 
 			# Prediction uses team ratings regardless of rating_mode (Spec §2.4).
-			effective_H = config.home_advantage_R + tactical_delta_R
-			home_E = predict_home_E(
+			base_H = config.home_advantage_R + tactical_delta_R
+			home_E_base = predict_home_E(
 				rating_system=config.rating_system,
 				home_state=h_eff,
 				away_state=a_eff,
-				home_advantage_R=effective_H,
+				home_advantage_R=base_H,
 				config=config,
 			)
+
+			home_form = 0.0
+			away_form = 0.0
+			form_delta_R = 0.0
+			if form_tracker is not None:
+				home_form = float(form_tracker.get(h_key))
+				away_form = float(form_tracker.get(a_key))
+				form_delta_R = float(config.form_beta_R) * (home_form - away_form)
+
+			home_E = float(home_E_base)
+			if form_tracker is not None and form_delta_R != 0.0:
+				home_E = float(
+					predict_home_E(
+						rating_system=config.rating_system,
+						home_state=h_eff,
+						away_state=a_eff,
+						home_advantage_R=base_H + form_delta_R,
+						config=config,
+					)
+				)
 
 			pred_row: dict[str, Any] = {
 				"match_id": int(row["match_id"]),
@@ -307,9 +367,21 @@ def run_backtest(
 				"home_team_id": int(row["home_team_id"]),
 				"away_team_id": int(row["away_team_id"]),
 				"period_index": int(t),
+				"home_R": float(h_eff.R),
+				"home_RD": float(h_eff.RD),
+				"home_sigma": float(h_eff.sigma),
+				"away_R": float(a_eff.R),
+				"away_RD": float(a_eff.RD),
+				"away_sigma": float(a_eff.sigma),
 				"home_E": float(home_E),
 				"S_home": float(row["S_home"]),
 			}
+
+			if form_tracker is not None:
+				pred_row["home_E_base"] = float(home_E_base)
+				pred_row["form_home"] = float(home_form)
+				pred_row["form_away"] = float(away_form)
+				pred_row["form_delta_R"] = float(form_delta_R)
 
 			# Tactical diagnostic column.
 			if config.tactical_covariate_enabled:
@@ -324,6 +396,15 @@ def run_backtest(
 				pred_row["market_home_E"] = float(market_expected_score(pH, pD))
 
 			pred_rows.append(pred_row)
+
+			# Update form online from the *base* residual (excluding form adjustment).
+			if form_tracker is not None:
+				r_star = standardized_residual(
+					float(row["S_home"]),
+					float(home_E_base),
+					clip=float(config.form_residual_clip),
+				)
+				form_tracker.update_from_home_residual(h_key, a_key, r_star)
 
 			# 2) Build per-entity games for this rating period.
 			# Update score term: discrete S by default, or MOV S~ if enabled.
@@ -453,6 +534,18 @@ def run_backtest(
 			cur.sigma = float(new_state.sigma)
 			cur.last_active_period = int(new_state.last_active_period)
 
+		if include_historical_ratings:
+			for key, state in registry._states.items():
+				if key[0] == "team":
+					historical_ratings.append({
+						"season": curr_season,
+						"stage": curr_stage,
+						"team_id": key[1],
+						"R": float(state.R),
+						"RD": float(state.RD),
+						"sigma": float(state.sigma),
+					})
+
 	pred_df = pd.DataFrame(pred_rows)
 	# Enforce deterministic output order.
 	pred_df = pred_df.sort_values(["date", "match_id"], kind="mergesort")
@@ -479,4 +572,6 @@ def run_backtest(
 	}
 	if return_predictions:
 		result["predictions"] = pred_df
+	if include_historical_ratings:
+		result["historical_ratings"] = pd.DataFrame(historical_ratings)
 	return result

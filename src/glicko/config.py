@@ -48,6 +48,15 @@ class GlickoConfig:
     mov_enabled: bool = False
     mov_lambda: float = 0.7
 
+    # --- RQ3: Momentum / form factor (prediction-time only) ---
+    # Form is tracked separately from (R, RD, sigma) and is applied only as a
+    # prediction-time rating shift; it must not affect stored ratings.
+    form_enabled: bool = False
+    form_rho: float = 0.85
+    form_beta_R: float = 50.0
+    form_residual_clip: float = 5.0
+    form_reset_on_season: bool = True
+
     market_benchmark_enabled: bool = False
     market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
 
@@ -74,6 +83,16 @@ class GlickoConfig:
     dominance_w1: float = 0.5
     dominance_w2: float = 0.35
     dominance_w3: float = 0.15
+
+    # --- Structural Shocks ---
+    shock_enabled: bool = False
+    shock_season_decay: float = 0.85
+    shock_season_rd_boost: float = 30.0
+    shock_season_reset_sigma: bool = True
+    shock_mid_stage: int = 20
+    shock_mid_decay: float = 0.95
+    shock_mid_rd_boost: float = 15.0
+    shock_mid_reset_sigma: bool = True
 
     @property
     def q(self) -> float:
@@ -138,6 +157,21 @@ class GlickoConfig:
             if self.mov_lambda <= 0 or not math.isfinite(self.mov_lambda):
                 raise ValueError(f"mov_lambda must be finite and > 0, got {self.mov_lambda!r}")
 
+        # Momentum / form factor validation
+        for name, val in (
+            ("form_rho", self.form_rho),
+            ("form_beta_R", self.form_beta_R),
+            ("form_residual_clip", self.form_residual_clip),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite, got {val!r}")
+        if not (0.0 <= self.form_rho < 1.0):
+            raise ValueError(f"form_rho must be in [0, 1), got {self.form_rho!r}")
+        if self.form_beta_R < 0.0:
+            raise ValueError(f"form_beta_R must be >= 0, got {self.form_beta_R!r}")
+        if self.form_residual_clip <= 0.0:
+            raise ValueError(f"form_residual_clip must be > 0, got {self.form_residual_clip!r}")
+
         if self.market_benchmark_enabled:
             if len(self.market_bookmakers) == 0:
                 raise ValueError("market_bookmakers must be a non-empty list/tuple when market_benchmark_enabled")
@@ -148,6 +182,16 @@ class GlickoConfig:
         if self.fifa_prior_enabled:
             if self.fifa_initial_RD <= 0 or not math.isfinite(self.fifa_initial_RD):
                 raise ValueError(f"fifa_initial_RD must be finite and > 0, got {self.fifa_initial_RD!r}")
+
+        if self.shock_enabled:
+            if not math.isfinite(self.shock_season_decay) or not (0.0 <= self.shock_season_decay <= 1.0):
+                raise ValueError("shock_season_decay must be between 0.0 and 1.0")
+            if not math.isfinite(self.shock_mid_decay) or not (0.0 <= self.shock_mid_decay <= 1.0):
+                raise ValueError("shock_mid_decay must be between 0.0 and 1.0")
+            if self.shock_season_rd_boost < 0:
+                raise ValueError("shock_season_rd_boost must be non-negative")
+            if self.shock_mid_rd_boost < 0:
+                raise ValueError("shock_mid_rd_boost must be non-negative")
 
     def __post_init__(self) -> None:
         # dataclass(frozen=True) => object is immutable; validate at construction time.

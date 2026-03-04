@@ -83,3 +83,15 @@ class EntityRegistry:
     def snapshot(self) -> Dict[EntityKey, EntityState]:
         """Returns a copy of the current registry state."""
         return {k: v.copy() for k, v in self._states.items()}
+
+    def apply_structural_shock(self, decay_factor: float, rd_boost: float, reset_sigma: bool) -> None:
+        """
+        Applies a structural shock to all team entities.
+        """
+        base_R = self.config.initial_R
+        for key, state in self._states.items():
+            if key[0] == "team":
+                state.R = base_R + (state.R - base_R) * decay_factor
+                state.RD = min(state.RD + rd_boost, self.config.rd_max)
+                if reset_sigma:
+                    state.sigma = self.config.initial_sigma
