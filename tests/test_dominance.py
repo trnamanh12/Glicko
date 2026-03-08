@@ -8,7 +8,7 @@ import pytest
 from glicko.config import GlickoConfig
 from glicko.extensions.dominance import (
     _safe_float,
-    _split_stat_by_possession,
+    _possession_share_home,
     compute_dominance_weight,
 )
 
@@ -55,26 +55,18 @@ class TestSafeFloat:
         assert _safe_float(row, "x") is None
 
 
-class TestSplitStatByPossession:
-    def test_equal_possession(self):
-        h, a = _split_stat_by_possession(10.0, 50.0, 50.0)
-        assert h == pytest.approx(5.0)
-        assert a == pytest.approx(5.0)
+class TestPossessionShareHome:
+    def test_uses_ratio_when_both_present(self):
+        assert _possession_share_home(60.0, 40.0) == pytest.approx(0.6)
 
-    def test_unequal_possession(self):
-        h, a = _split_stat_by_possession(12.0, 60.0, 40.0)
-        assert h == pytest.approx(7.2)
-        assert a == pytest.approx(4.8)
+    def test_falls_back_to_percent_when_away_missing(self):
+        assert _possession_share_home(55.0, None) == pytest.approx(0.55)
 
-    def test_missing_total(self):
-        h, a = _split_stat_by_possession(None, 50.0, 50.0)
-        assert h is None
-        assert a is None
+    def test_invalid_percent_returns_none(self):
+        assert _possession_share_home(120.0, None) is None
 
-    def test_zero_possession(self):
-        h, a = _split_stat_by_possession(10.0, 0.0, 0.0)
-        assert h is None
-        assert a is None
+    def test_negative_returns_none(self):
+        assert _possession_share_home(-1.0, 50.0) is None
 
 
 # --- Tests for compute_dominance_weight ---
@@ -82,59 +74,66 @@ class TestSplitStatByPossession:
 class TestComputeDominanceWeight:
     def test_kappa_zero_returns_one(self):
         cfg = _dom_config(dominance_kappa=0.0)
-        row = _make_row(possession_home=60, possession_away=40, shoton=10, corner=8)
-        assert compute_dominance_weight(row, cfg, score_home=1.0) == 1.0
+        row = _make_row(possession_home=60, possession_away=40)
+        assert compute_dominance_weight(row, cfg, score_home=1.0) == pytest.approx(1.0)
 
     def test_missing_all_stats_returns_one(self):
         cfg = _dom_config()
         row = _make_row()  # no stat columns at all
-        assert compute_dominance_weight(row, cfg, score_home=1.0) == 1.0
+        assert compute_dominance_weight(row, cfg, score_home=1.0) == pytest.approx(1.0)
 
     def test_draw_returns_one_regardless_of_stats(self):
-        """Draw => sign(0.5 - 0.5) = 0 => omega = 1."""
+        """Draw => omega is neutral (1.0) regardless of possession."""
         cfg = _dom_config()
-        row = _make_row(possession_home=70, possession_away=30, shoton=10, corner=6)
+        row = _make_row(possession_home=70, possession_away=30)
         omega = compute_dominance_weight(row, cfg, score_home=0.5)
         assert omega == pytest.approx(1.0)
 
     def test_home_win_with_home_dominance_upweights(self):
-        """Win + dominant => omega > 1."""
+        """Win + dominant => omega > baseline."""
         cfg = _dom_config()
-        row = _make_row(possession_home=65, possession_away=35, shoton=14, corner=10)
+        row = _make_row(possession_home=65, possession_away=35)
         omega = compute_dominance_weight(row, cfg, score_home=1.0)
         assert omega > 1.0
 
     def test_home_win_with_away_dominance_downweights(self):
-        """Win + outplayed => omega < 1."""
+        """Very low winner possession => omega < 1 (lucky win)."""
         cfg = _dom_config()
-        row = _make_row(possession_home=35, possession_away=65, shoton=14, corner=10)
+        row = _make_row(possession_home=35, possession_away=65)
         omega = compute_dominance_weight(row, cfg, score_home=1.0)
         assert omega < 1.0
 
     def test_home_loss_with_away_dominance_upweights(self):
         """Loss + outplayed => sign(-1) * negative D => positive contribution => omega > 1."""
         cfg = _dom_config()
-        row = _make_row(possession_home=35, possession_away=65, shoton=14, corner=10)
+        row = _make_row(possession_home=35, possession_away=65)
         omega = compute_dominance_weight(row, cfg, score_home=0.0)
         assert omega > 1.0
 
     def test_omega_never_below_floor(self):
         cfg = _dom_config(dominance_kappa=10.0)  # very aggressive
-        row = _make_row(possession_home=10, possession_away=90, shoton=20, corner=12)
+        row = _make_row(possession_home=10, possession_away=90)
         omega = compute_dominance_weight(row, cfg, score_home=1.0)
         assert omega >= 0.1
 
-    def test_only_possession_available(self):
+    def test_only_home_possession_available(self):
         cfg = _dom_config()
-        row = _make_row(possession_home=60, possession_away=40)
+        row = _make_row(possession_home=60)
         omega = compute_dominance_weight(row, cfg, score_home=1.0)
-        # D = w1 * (60/100 - 0.5) = 0.5 * 0.1 = 0.05, omega = 1 + 0.3 * 1 * 0.05 = 1.015
+        # D = w1 * (0.60 - 0.5) = 0.5 * 0.1 = 0.05, omega = 1.0 + 0.3 * 1 * 0.05 = 1.015
         assert omega > 1.0
         assert omega < 1.1  # small effect with only one component
 
+    def test_small_possession_deficit_is_normal_win(self):
+        """48-52 possession should not be labeled as a lucky win."""
+        cfg = _dom_config(dominance_lucky_possession_threshold=0.43)
+        row = _make_row(possession_home=48, possession_away=52)
+        omega = compute_dominance_weight(row, cfg, score_home=1.0)
+        assert omega == pytest.approx(1.0)
+
     def test_symmetric_home_away(self):
-        """50-50 stats => D=0 => omega=1 regardless of score."""
+        """50-50 stats => D=0 => omega=baseline regardless of score."""
         cfg = _dom_config()
-        row = _make_row(possession_home=50, possession_away=50, shoton=10, corner=8)
+        row = _make_row(possession_home=50, possession_away=50)
         omega = compute_dominance_weight(row, cfg, score_home=1.0)
         assert omega == pytest.approx(1.0)
