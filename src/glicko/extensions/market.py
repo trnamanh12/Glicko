@@ -4,7 +4,7 @@ Spec: `Specification.md` V2 (market benchmark) and `implementationplan.md` §13.
 
 This is a **prediction-time benchmark** only; it must not affect rating updates.
 
-The dataset contains bookmaker odds columns such as:
+The dataset contains bookmaker odds columns such as (only use the following columns because the others have many missing values):
 	B365H, B365D, B365A
 	WHH, WHD, WHA
 	VCH, VCD, VCA
