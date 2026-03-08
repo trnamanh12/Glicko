@@ -41,9 +41,9 @@ def standardized_residual(
     p = float(E)
     if not math.isfinite(p):
         p = 0.5
-    p = min(max(p, float(eps)), 1.0 - float(eps))
-    den = math.sqrt(p * (1.0 - p))
-    r = (float(S) - p) / den
+    p = min(max(p, float(eps)), 1.0 - float(eps)) # defensive: ensure p is in [eps, 1-eps]
+    den = math.sqrt(p * (1.0 - p)) # den = sqrt(E(1-E))
+    r = (float(S) - p) / den # r = (S - E) / sqrt(E(1-E))
     if clip is None:
         return float(r)
     c = float(clip)
@@ -75,15 +75,15 @@ class FormTracker:
         Because S_away = 1 - S_home and E_away = 1 - E_home, the away residual is
         -r*_home under the same variance proxy.
         """
-        r = float(r_star_home)
+        r = float(r_star_home) # r_star_home is 
         # Defensive clipping (also performed by standardized_residual, but keep robust
         # if callers supply a raw value).
-        c = float(self.residual_clip)
+        c = float(self.residual_clip) 
         if math.isfinite(c) and c > 0.0:
-            r = float(max(-c, min(c, r)))
+            r = float(max(-c, min(c, r))) # clip r to [-c, c]
 
         rho = float(self.rho)
-        one_minus = 1.0 - rho
+        one_minus = 1.0 - rho   
 
         fh0 = self.get(home_key)
         fa0 = self.get(away_key)

@@ -83,6 +83,7 @@ class GlickoConfig:
     dominance_w1: float = 0.5
     dominance_w2: float = 0.35
     dominance_w3: float = 0.15
+    dominance_lucky_possession_threshold: float = 0.45
 
     # --- Structural Shocks ---
     shock_enabled: bool = False
@@ -118,6 +119,17 @@ class GlickoConfig:
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
+
+        if not math.isfinite(self.dominance_lucky_possession_threshold):
+            raise ValueError(
+                "dominance_lucky_possession_threshold must be finite, "
+                f"got {self.dominance_lucky_possession_threshold!r}"
+            )
+        if not (0.0 < self.dominance_lucky_possession_threshold < 0.5):
+            raise ValueError(
+                "dominance_lucky_possession_threshold must be in (0, 0.5), "
+                f"got {self.dominance_lucky_possession_threshold!r}"
+            )
 
         if self.initial_RD <= 0:
             raise ValueError(f"initial_RD must be > 0, got {self.initial_RD}")
