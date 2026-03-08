@@ -5,19 +5,28 @@ Spec §20: Match-dominance weighting.
 This extension assigns an additional confidence weight omega to a match's rating
 update, based on post-match dominance statistics.
 
+This implementation intentionally uses *possession only* (per-team columns
+`possession_home`, `possession_away`). Shot-based features are excluded because
+deriving per-team shot counts from match-level totals can introduce large,
+unstable errors.
+
 Design constraints:
 - Must be strictly positive (clamped to [0.1, inf)).
-- Must be robust to missing columns (then omega=1).
+- Must be robust to missing columns (then omega=1.0).
 - Must not affect prediction-time features.
 
 Formula (Spec §20.4):
-    omega = max(0.1, 1 + kappa * sign(S_tilde - 0.5) * D)
+    Let p_win be the winner's possession share.
 
-where D is a normalized dominance index (Spec §20.2):
-    D = w1*(poss_home/100) + w2*(shoton_diff/(shoton_total+1)) + w3*(corner_diff/(corner_total+1))
+    - Normal win zone (no modulation): p_win in [p_lucky, 1 - p_lucky]
+        omega = 1.0
+    - Lucky-win zone (winner had very low possession): p_win < p_lucky
+        omega = max(0.1, 1.0 + kappa * sign(S_tilde - 0.5) * D)
+    - Convincing-win zone (winner had very high possession): p_win > 1 - p_lucky
+        omega = max(0.1, 1.0 + kappa * sign(S_tilde - 0.5) * D)
 
-Match-level stats (shoton, shotoff, cross, corner) are split per-team using
-possession as a proxy (Spec §20.3).
+where D is a normalized possession dominance index (Spec §20.2):
+    D = w1 * (poss_share_home - 0.5)
 """
 
 from __future__ import annotations
@@ -40,19 +49,29 @@ def _safe_float(row: pd.Series, col: str) -> float | None:
         return None
 
 
-def _split_stat_by_possession(
-    total: float | None,
-    poss_home: float | None,
-    poss_away: float | None,
-) -> tuple[float | None, float | None]:
-    """Split a match-level total stat into home/away using possession share."""
-    if total is None or poss_home is None or poss_away is None:
-        return None, None
-    poss_sum = poss_home + poss_away
-    if poss_sum <= 0:
-        return None, None
-    home_share = poss_home / poss_sum
-    return total * home_share, total * (1.0 - home_share)
+def _possession_share_home(poss_home: float | None, poss_away: float | None) -> float | None:
+    """Compute home possession share in [0,1] from available columns.
+
+    Preference order:
+    - If both home/away possession are present, compute `poss_home/(poss_home+poss_away)`.
+    - If only home possession is present, interpret it as a percentage and compute `poss_home/100`.
+
+    Returns None when inputs are missing or invalid.
+    """
+    if poss_home is None:
+        return None
+
+    if poss_away is not None:
+        if poss_home < 0.0 or poss_away < 0.0:
+            return None
+        poss_sum = poss_home + poss_away
+        if poss_sum <= 0.0:
+            return None
+        return poss_home / poss_sum
+
+    if poss_home < 0.0 or poss_home > 100.0:
+        return None
+    return poss_home / 100.0
 
 
 def compute_dominance_weight(
@@ -63,60 +82,50 @@ def compute_dominance_weight(
 ) -> float:
     """Compute a per-match update weight omega.
 
-    Implements Spec §20.2-§20.4:
-        D = w1*(poss_home/100) + w2*(shoton_diff/(shoton_total+1)) + w3*(corner_diff/(corner_total+1))
-        omega = max(0.1, 1 + kappa * sign(S - 0.5) * D)
+    Implements Spec §20.2-§20.4 (possession-only):
+        D = w1 * (poss_share_home - 0.5)
 
-    The sign(S - 0.5) term ensures:
-      - Win + dominated => omega > 1 (reliable result, upweighted)
-      - Win + outplayed => omega < 1 (lucky result, downweighted)
-      - Draw => omega = 1 (sign = 0, no modulation)
+        If score_home is a draw (0.5), omega = 1.0.
+
+        Otherwise let p_win be the winner's possession share:
+          - If p_win < p_lucky: omega = max(0.1, 1.0 + kappa * sign(S - 0.5) * D)
+          - If p_win > 1 - p_lucky: omega = max(0.1, 1.0 + kappa * sign(S - 0.5) * D)
+          - Else: omega = 1.0
+
+    Interpretation:
+      - Wins with near-even possession are treated as "normal" (omega = 1.0).
+      - Wins with very low winner possession (below p_lucky) are treated as "lucky"
+        and can produce omega < 1.
+      - Wins with very high winner possession (above 1 - p_lucky) are treated as
+        "convincing" and produce omega > 1.
 
     Args:
         row: match row with stat columns
-        config: provides kappa and w1/w2/w3 weights
+        config: provides kappa and w1 weight
         score_home: the home score (S or S_tilde), used for sign(S-0.5) term
 
     Returns:
-        Weight omega >= 0.1. Returns 1.0 if stats are missing.
+        Weight omega >= 0.1. Returns 1.0 if possession stats are missing/invalid.
     """
+    base = 1.0
     kappa = float(config.dominance_kappa)
-    if kappa == 0.0:
+
+    p_lucky = float(getattr(config, "dominance_lucky_possession_threshold", 0.43))
+
+    # Draws are not modulated and do not get the win baseline.
+    if score_home == 0.5:
         return 1.0
 
     pos_h = _safe_float(row, "possession_home")
     pos_a = _safe_float(row, "possession_away")
 
-    # Split match-level totals into per-team estimates using possession.
-    shoton_total = _safe_float(row, "shoton")
-    shoton_h, shoton_a = _split_stat_by_possession(shoton_total, pos_h, pos_a)
+    poss_share_home = _possession_share_home(pos_h, pos_a)
+    if poss_share_home is None:
+        return base
 
-    corner_total = _safe_float(row, "corner")
-    corner_h, corner_a = _split_stat_by_possession(corner_total, pos_h, pos_a)
-
-    # If no dominance inputs exist at all, return neutral weight.
-    if pos_h is None and shoton_h is None and corner_h is None:
-        return 1.0
-
-    # Compute dominance index D using normalized ratios (Spec §20.2).
-    D = 0.0
+    # Possession-only dominance index (positive => home dominated).
     w1 = float(config.dominance_w1)
-    w2 = float(config.dominance_w2)
-    w3 = float(config.dominance_w3)
-
-    # Possession component: poss_home/100, centered around 0.5.
-    if pos_h is not None:
-        D += w1 * (pos_h / 100.0 - 0.5)
-
-    # Shots-on-target component: normalized difference.
-    if shoton_h is not None and shoton_a is not None:
-        total = shoton_h + shoton_a + 1.0  # +1 to avoid division by zero
-        D += w2 * (shoton_h - shoton_a) / total
-
-    # Corner component: normalized difference.
-    if corner_h is not None and corner_a is not None:
-        total = corner_h + corner_a + 1.0
-        D += w3 * (corner_h - corner_a) / total
+    D = w1 * (poss_share_home - 0.5)
 
     # Score direction term: sign(S_home - 0.5).
     score_sign = 0.0
@@ -125,7 +134,15 @@ def compute_dominance_weight(
     elif score_home < 0.5:
         score_sign = -1.0
 
-    omega = 1.0 + kappa * score_sign * D
+    # Winner possession share (0..1) used for lucky/convincing gating.
+    winner_poss = poss_share_home if score_sign > 0.0 else (1.0 - poss_share_home)
+
+    # Normal zone: do not modulate at all.
+    if p_lucky <= winner_poss <= (1.0 - p_lucky):
+        return base
+
+    # Extreme zones: apply modulation (can yield omega < 1 for "clear lucky" wins).
+    omega = base + kappa * score_sign * D
     if not math.isfinite(omega):
-        return 1.0
+        return base
     return float(max(0.1, omega))
