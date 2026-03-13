@@ -31,6 +31,9 @@ class GlickoConfig:
     initial_RD: float = 350.0
     rd_max: float = 350.0
     home_advantage_R: float = 0.0
+    team_home_advantage_enabled: bool = False
+    team_home_advantage_alpha: float = 0.15
+    team_home_advantage_k_R: float = 50.0
 
     # --- Glicko-1 ---
     # q is computed as ln(10)/400 and exposed as a property.
@@ -116,6 +119,8 @@ class GlickoConfig:
             ("initial_RD", self.initial_RD),
             ("rd_max", self.rd_max),
             ("home_advantage_R", self.home_advantage_R),
+            ("team_home_advantage_alpha", self.team_home_advantage_alpha),
+            ("team_home_advantage_k_R", self.team_home_advantage_k_R),
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
@@ -138,6 +143,17 @@ class GlickoConfig:
         if self.initial_RD > self.rd_max:
             raise ValueError(
                 f"initial_RD must be <= rd_max (cap), got initial_RD={self.initial_RD}, rd_max={self.rd_max}"
+            )
+
+        if not (0.0 < self.team_home_advantage_alpha < 1.0):
+            raise ValueError(
+                "team_home_advantage_alpha must be in (0, 1), "
+                f"got {self.team_home_advantage_alpha!r}"
+            )
+        if self.team_home_advantage_k_R <= 0.0:
+            raise ValueError(
+                "team_home_advantage_k_R must be > 0, "
+                f"got {self.team_home_advantage_k_R!r}"
             )
 
         # Glicko-1 requirements

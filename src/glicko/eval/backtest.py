@@ -39,6 +39,7 @@ from glicko.extensions.form import FormTracker, standardized_residual
 from glicko.extensions.market import consensus_market_probs, market_expected_score
 from glicko.extensions.mov import mov_S_tilde
 from glicko.extensions.positions import compute_position_weights
+from glicko.extensions.team_home_advantage import TeamHomeAdvantageTracker
 from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
 from glicko.io.storage import write_current_ratings, write_predictions
 from glicko.types import EntityKey, EntityState, Game
@@ -234,7 +235,7 @@ def run_backtest(
 
 	# FIFA priors and age volatility lookups for player mode.
 	fifa_lookup = None
-	age_lookup = None
+	age_lookup = None # f
 	if is_player_mode:
 		if config.fifa_prior_enabled and player_attributes_csv is not None:
 			from glicko.extensions.fifa import PlayerAttributesLookup
@@ -247,6 +248,13 @@ def run_backtest(
 	form_tracker: FormTracker | None = None
 	if config.form_enabled:
 		form_tracker = FormTracker(rho=float(config.form_rho), residual_clip=float(config.form_residual_clip))
+	team_home_tracker: TeamHomeAdvantageTracker | None = None
+	if config.team_home_advantage_enabled:
+		team_home_tracker = TeamHomeAdvantageTracker(
+			baseline_R=float(config.home_advantage_R),
+			alpha=float(config.team_home_advantage_alpha),
+			k_R=float(config.team_home_advantage_k_R),
+		)
 
 	pred_rows: list[dict[str, Any]] = []
 	historical_ratings: list[dict[str, Any]] = []
@@ -330,7 +338,10 @@ def run_backtest(
 				)
 
 			# Prediction uses team ratings regardless of rating_mode (Spec §2.4).
-			base_H = config.home_advantage_R + tactical_delta_R
+			team_home_advantage_R = float(config.home_advantage_R)
+			if team_home_tracker is not None:
+				team_home_advantage_R = float(team_home_tracker.get(h_key))
+			base_H = team_home_advantage_R + tactical_delta_R
 			home_E_base = predict_home_E(
 				rating_system=config.rating_system,
 				home_state=h_eff,
@@ -376,6 +387,8 @@ def run_backtest(
 				"home_E": float(home_E),
 				"S_home": float(row["S_home"]),
 			}
+			if team_home_tracker is not None:
+				pred_row["team_home_advantage_R"] = float(team_home_advantage_R)
 
 			if form_tracker is not None:
 				pred_row["home_E_base"] = float(home_E_base)
@@ -396,6 +409,13 @@ def run_backtest(
 				pred_row["market_home_E"] = float(market_expected_score(pH, pD))
 
 			pred_rows.append(pred_row)
+
+			if team_home_tracker is not None:
+				team_home_tracker.update_from_home_result(
+					h_key,
+					S=float(row["S_home"]),
+					E=float(home_E_base),
+				)
 
 			# Update form online from the *base* residual (excluding form adjustment).
 			if form_tracker is not None:
@@ -572,6 +592,8 @@ def run_backtest(
 	}
 	if return_predictions:
 		result["predictions"] = pred_df
+	if team_home_tracker is not None:
+		result["team_home_advantages"] = pd.DataFrame(team_home_tracker.to_rows())
 	if include_historical_ratings:
 		result["historical_ratings"] = pd.DataFrame(historical_ratings)
 	return result

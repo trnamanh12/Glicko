@@ -1,15 +1,14 @@
 import pytest
 import pandas as pd
-import os
+from pathlib import Path
 from glicko.data.loader import load_matches_csv, derive_S_discrete, extract_lineup_ids
 from glicko.core.periodization import compute_period_key, assign_period_index
 
-# Absolute path to the data file
-DATA_PATH = "/home/trnmah/programming/thesis/demo/Glicko/dataset/Premier_League_Match.csv"
+DATA_PATH = Path(__file__).resolve().parents[1] / "dataset" / "Premier_League_Match.csv"
 
 def test_load_matches_csv():
-    assert os.path.exists(DATA_PATH), f"Data file not found at {DATA_PATH}"
-    df = load_matches_csv(DATA_PATH)
+    assert DATA_PATH.exists(), f"Data file not found at {DATA_PATH}"
+    df = load_matches_csv(str(DATA_PATH))
     
     # 4.4 Loader verification tests
     # - match_id unique
@@ -43,7 +42,7 @@ def test_extract_lineup_ids():
     assert ids == [101, 102]
 
 def test_periodization_per_match():
-    df = load_matches_csv(DATA_PATH).iloc[:10].copy()
+    df = load_matches_csv(str(DATA_PATH)).iloc[:10].copy()
     df["period_key"] = compute_period_key(df, "per_match")
     df = assign_period_index(df)
     
@@ -56,7 +55,7 @@ def test_periodization_per_match():
     pd.testing.assert_frame_equal(df, sorted_df)
 
 def test_periodization_per_stage():
-    df = load_matches_csv(DATA_PATH).iloc[:100].copy()
+    df = load_matches_csv(str(DATA_PATH)).iloc[:100].copy()
     df["period_key"] = compute_period_key(df, "per_stage")
     df = assign_period_index(df)
     
@@ -68,7 +67,7 @@ def test_periodization_per_stage():
     pd.testing.assert_frame_equal(df, sorted_df)
 
 def test_periodization_weekly():
-    df = load_matches_csv(DATA_PATH).iloc[:100].copy()
+    df = load_matches_csv(str(DATA_PATH)).iloc[:100].copy()
     df["period_key"] = compute_period_key(df, "weekly")
     df = assign_period_index(df)
     
