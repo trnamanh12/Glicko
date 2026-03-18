@@ -33,7 +33,8 @@ from glicko.core.periodization import assign_period_index, compute_period_key
 from glicko.core.predict import predict_home_E
 from glicko.core.registry import EntityRegistry
 from glicko.data.loader import extract_lineup_ids
-from glicko.eval.metrics import brier_score_expected
+from glicko.eval.metrics import brier_score_expected, multiclass_log_loss_1x2, ranked_probability_score
+from glicko.extensions.draw_model import OrderedLogitParams, fit_ordered_logit, outcome_to_ordinal, predict_ordered_logit_from_home_E
 from glicko.extensions.dominance import compute_dominance_weight
 from glicko.extensions.form import FormTracker, standardized_residual
 from glicko.extensions.market import consensus_market_probs, market_expected_score
@@ -45,6 +46,33 @@ from glicko.io.storage import write_current_ratings, write_predictions
 from glicko.types import EntityKey, EntityState, Game
 
 logger = logging.getLogger(__name__)
+
+
+def _draw_history_arrays(
+	draw_history: list[tuple[int, float, int]],
+	*,
+	current_period: int,
+	config: GlickoConfig,
+) -> tuple[np.ndarray, np.ndarray] | None:
+	"""Build chronological training arrays for the ordered-logit draw model."""
+	if config.draw_model != "ordered_logit":
+		return None
+	if len(draw_history) < int(config.ordered_logit_min_matches):
+		return None
+
+	rows = draw_history
+	if config.ordered_logit_refit_mode == "rolling":
+		assert config.ordered_logit_window_periods is not None
+		min_period = int(current_period) - int(config.ordered_logit_window_periods)
+		rows = [row for row in draw_history if int(row[0]) >= min_period]
+		if len(rows) < int(config.ordered_logit_min_matches):
+			return None
+	if len({int(row[2]) for row in rows}) < 3:
+		return None
+
+	home_E_scalar = np.asarray([float(row[1]) for row in rows], dtype=float)
+	y = np.asarray([int(row[2]) for row in rows], dtype=int)
+	return (home_E_scalar, y)
 
 
 def _require_cols(df: pd.DataFrame, cols: list[str]) -> None:
@@ -193,6 +221,12 @@ def run_backtest(
 	Returns:
 		A dict with at least: brier, n_predictions, and config summary.
 	"""
+	if config.draw_model not in ("none", "ordered_logit"):
+		raise NotImplementedError(
+			f"draw_model={config.draw_model!r} is not implemented yet; "
+			"currently supported: 'none', 'ordered_logit'"
+		)
+
 	_require_cols(
 		matches_df,
 		[
@@ -226,7 +260,7 @@ def run_backtest(
 	tactical_lookup: TacticalLookup | None = None
 	if config.tactical_covariate_enabled:
 		if team_attributes_csv is not None:
-			tactical_lookup = TacticalLookup(team_attributes_csv)
+			tactical_lookup = TacticalLookup(team_attributes_csv) # 
 		else:
 			logger.warning(
 				"tactical_covariate_enabled=True but no team_attributes_csv provided; "
@@ -235,7 +269,7 @@ def run_backtest(
 
 	# FIFA priors and age volatility lookups for player mode.
 	fifa_lookup = None
-	age_lookup = None # f
+	age_lookup = None 
 	if is_player_mode:
 		if config.fifa_prior_enabled and player_attributes_csv is not None:
 			from glicko.extensions.fifa import PlayerAttributesLookup
@@ -257,20 +291,38 @@ def run_backtest(
 		)
 
 	pred_rows: list[dict[str, Any]] = []
+	draw_history: list[tuple[int, float, int]] = []
 	historical_ratings: list[dict[str, Any]] = []
 	last_season: str | None = None
 	mid_season_applied: bool = False
+	draw_model_params: OrderedLogitParams | None = None
 
 	# Iterate rating periods in chronological order.
 	periods = df["period_index"].dropna().astype(int).unique().tolist()
 	periods.sort()
 
 	for t in periods:
+		if config.draw_model == "ordered_logit":
+			arrays = _draw_history_arrays(draw_history, current_period=int(t), config=config)
+			if arrays is not None:
+				home_E_hist, y_hist = arrays
+				try:
+					draw_model_params = fit_ordered_logit(
+						home_E_hist,
+						y_hist,
+						l2=float(config.ordered_logit_l2),
+						initial_params=draw_model_params,
+					)
+				except Exception as exc:
+					logger.warning("Ordered-logit fit failed at period %s; using scalar home_E fallback: %s", t, exc)
+					draw_model_params = None
+
 		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort")
+		period_draw_history: list[tuple[int, float, int]] = []
 
 		# Ensure team entities exist before snapshotting.
 		for _, row in events_t.iterrows():
-			h_key: EntityKey = ("team", int(row["home_team_id"]))
+			h_key: EntityKey = ("team", int(row["home_team_id"])) # h_key definition
 			a_key: EntityKey = ("team", int(row["away_team_id"]))
 			# Important: first appearance should not accumulate fictitious inactivity.
 			if registry.get(h_key) is None:
@@ -291,7 +343,7 @@ def run_backtest(
 			and last_season is not None
 			and curr_season != last_season
 		):
-			form_tracker.reset_all()
+			form_tracker.reset_all() # reset form after every season change
 
 		if config.shock_enabled:
 			if last_season is not None and curr_season != last_season:
@@ -320,7 +372,7 @@ def run_backtest(
 		games_by_entity: dict[EntityKey, list[Game]] = {}
 
 		# 1) Predict & build games for each match in this period.
-		for _, row in events_t.iterrows():
+		for _, row in events_t.iterrows(): # iterate matches in this period
 			h_key = ("team", int(row["home_team_id"]))
 			a_key = ("team", int(row["away_team_id"]))
 			h_eff = eff_snapshot[h_key]
@@ -358,9 +410,9 @@ def run_backtest(
 				away_form = float(form_tracker.get(a_key))
 				form_delta_R = float(config.form_beta_R) * (home_form - away_form)
 
-			home_E = float(home_E_base)
+			home_E_scalar = float(home_E_base)
 			if form_tracker is not None and form_delta_R != 0.0:
-				home_E = float(
+				home_E_scalar = float(
 					predict_home_E(
 						rating_system=config.rating_system,
 						home_state=h_eff,
@@ -369,6 +421,19 @@ def run_backtest(
 						config=config,
 					)
 				)
+
+			home_win_prob = float("nan")
+			draw_prob = float("nan")
+			away_win_prob = float("nan")
+			home_E = float(home_E_scalar)
+			ordered_logit_n_fit = float("nan")
+			if config.draw_model == "ordered_logit" and draw_model_params is not None:
+				home_win_prob, draw_prob, away_win_prob = predict_ordered_logit_from_home_E(
+					home_E_scalar,
+					draw_model_params,
+				)
+				home_E = float(home_win_prob + 0.5 * draw_prob)
+				ordered_logit_n_fit = float(draw_model_params.n_fit)
 
 			pred_row: dict[str, Any] = {
 				"match_id": int(row["match_id"]),
@@ -387,6 +452,12 @@ def run_backtest(
 				"home_E": float(home_E),
 				"S_home": float(row["S_home"]),
 			}
+			if config.draw_model == "ordered_logit":
+				pred_row["home_E_scalar"] = float(home_E_scalar)
+				pred_row["home_win_prob"] = float(home_win_prob)
+				pred_row["draw_prob"] = float(draw_prob)
+				pred_row["away_win_prob"] = float(away_win_prob)
+				pred_row["ordered_logit_n_fit"] = float(ordered_logit_n_fit)
 			if team_home_tracker is not None:
 				pred_row["team_home_advantage_R"] = float(team_home_advantage_R)
 
@@ -409,6 +480,13 @@ def run_backtest(
 				pred_row["market_home_E"] = float(market_expected_score(pH, pD))
 
 			pred_rows.append(pred_row)
+			period_draw_history.append(
+				(
+					int(t),
+					float(home_E_scalar),
+					int(outcome_to_ordinal(float(row["S_home"]))),
+				)
+			)
 
 			if team_home_tracker is not None:
 				team_home_tracker.update_from_home_result(
@@ -566,6 +644,9 @@ def run_backtest(
 						"sigma": float(state.sigma),
 					})
 
+		if config.draw_model == "ordered_logit" and period_draw_history:
+			draw_history.extend(period_draw_history)
+
 	pred_df = pd.DataFrame(pred_rows)
 	# Enforce deterministic output order.
 	pred_df = pred_df.sort_values(["date", "match_id"], kind="mergesort")
@@ -590,6 +671,29 @@ def run_backtest(
 		"artifacts": artifacts,
 		"config": asdict(config),
 	}
+	if config.draw_model == "ordered_logit":
+		mask = pred_df[["home_win_prob", "draw_prob", "away_win_prob"]].notna().all(axis=1)
+		result["n_1x2_predictions"] = int(mask.sum())
+		if int(mask.sum()) > 0:
+			result["multiclass_log_loss"] = float(
+				multiclass_log_loss_1x2(
+					pred_df.loc[mask, "S_home"].to_numpy(),
+					pred_df.loc[mask, "home_win_prob"].to_numpy(),
+					pred_df.loc[mask, "draw_prob"].to_numpy(),
+					pred_df.loc[mask, "away_win_prob"].to_numpy(),
+				)
+			)
+			result["rps"] = float(
+				ranked_probability_score(
+					pred_df.loc[mask, "S_home"].to_numpy(),
+					pred_df.loc[mask, "home_win_prob"].to_numpy(),
+					pred_df.loc[mask, "draw_prob"].to_numpy(),
+					pred_df.loc[mask, "away_win_prob"].to_numpy(),
+				)
+			)
+		else:
+			result["multiclass_log_loss"] = float("nan")
+			result["rps"] = float("nan")
 	if return_predictions:
 		result["predictions"] = pred_df
 	if team_home_tracker is not None:

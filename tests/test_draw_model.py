@@ -1,0 +1,38 @@
+import numpy as np
+import pytest
+
+from glicko.extensions.draw_model import (
+    OrderedLogitParams,
+    fit_ordered_logit,
+    outcome_to_ordinal,
+    predict_ordered_logit_from_home_E,
+)
+
+
+def test_outcome_to_ordinal_maps_football_scores():
+    arr = outcome_to_ordinal(np.array([0.0, 0.5, 1.0]))
+    assert np.array_equal(arr, np.array([0, 1, 2]))
+
+
+def test_fit_ordered_logit_requires_all_three_outcomes():
+    with pytest.raises(ValueError, match="requires historical examples"):
+        fit_ordered_logit(np.array([0.4, 0.6]), np.array([0, 2]))
+
+
+def test_predict_ordered_logit_from_home_E_returns_normalized_probs():
+    params = OrderedLogitParams(theta1=-0.5, theta2=0.5, beta=1.0, n_fit=100)
+    p_home, p_draw, p_away = predict_ordered_logit_from_home_E(0.5, params)
+    assert p_home == pytest.approx(p_away)
+    assert p_draw > 0.0
+    assert p_home + p_draw + p_away == pytest.approx(1.0)
+
+
+def test_fit_ordered_logit_returns_valid_parameters():
+    home_E_scalar = np.array([0.20, 0.35, 0.50, 0.52, 0.65, 0.80, 0.45, 0.55, 0.30], dtype=float)
+    y = np.array([0, 0, 1, 1, 2, 2, 1, 2, 0], dtype=int)
+    params = fit_ordered_logit(home_E_scalar, y, l2=1e-3)
+    assert params.beta > 0.0
+    assert params.theta1 < params.theta2
+    p_home, p_draw, p_away = predict_ordered_logit_from_home_E(home_E_scalar, params)
+    total = p_home + p_draw + p_away
+    assert np.allclose(total, 1.0)

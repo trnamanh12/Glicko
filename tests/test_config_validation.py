@@ -21,3 +21,13 @@ def test_team_home_advantage_alpha_must_be_between_zero_and_one():
 def test_team_home_advantage_k_R_must_be_positive():
     with pytest.raises(ValueError, match="team_home_advantage_k_R"):
         GlickoConfig(team_home_advantage_k_R=0.0)
+
+
+def test_ordered_logit_rolling_requires_window_periods():
+    with pytest.raises(ValueError, match="ordered_logit_window_periods"):
+        GlickoConfig(draw_model="ordered_logit", ordered_logit_refit_mode="rolling")
+
+
+def test_draw_model_must_be_known_value():
+    with pytest.raises(ValueError, match="draw_model must be one of"):
+        GlickoConfig(draw_model="unknown")  # type: ignore[arg-type]

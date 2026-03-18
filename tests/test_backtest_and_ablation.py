@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from glicko.config import GlickoConfig
 from glicko.eval.ablation import run_ablation
@@ -20,6 +21,22 @@ def _tiny_matches_df() -> pd.DataFrame:
 			"home_goals": [1, 0],
 			"away_goals": [0, 0],
 			"S_home": [1.0, 0.5],
+		}
+	)
+
+
+def _draw_model_matches_df() -> pd.DataFrame:
+	return pd.DataFrame(
+		{
+			"match_id": [1, 2, 3, 4],
+			"date": ["2020-01-01", "2020-01-08", "2020-01-15", "2020-01-22"],
+			"season": ["2019/2020"] * 4,
+			"stage": [1, 2, 3, 4],
+			"home_team_id": [1, 2, 1, 2],
+			"away_team_id": [2, 1, 2, 1],
+			"home_goals": [1, 0, 0, 2],
+			"away_goals": [0, 0, 1, 1],
+			"S_home": [1.0, 0.5, 0.0, 1.0],
 		}
 	)
 
@@ -80,3 +97,23 @@ def test_run_ablation_returns_table_with_baseline_and_delta():
 	# baseline row delta should be 0
 	baseline_row = tab.loc[tab["name"] == "baseline"].iloc[0]
 	assert float(baseline_row["delta_vs_baseline"]) == 0.0
+
+
+def test_ordered_logit_draw_model_exports_probabilities_and_metrics():
+	cfg = GlickoConfig(
+		rating_system="glicko2",
+		rating_mode="team",
+		period_mode="per_match",
+		draw_model="ordered_logit",
+		ordered_logit_min_matches=3,
+	)
+	res = run_backtest(_draw_model_matches_df(), cfg, return_predictions=True)
+	pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+	assert set(["home_E_scalar", "home_win_prob", "draw_prob", "away_win_prob"]).issubset(pred.columns)
+	assert int(res["n_1x2_predictions"]) == 1
+	last = pred.iloc[-1]
+	assert float(last["home_win_prob"]) + float(last["draw_prob"]) + float(last["away_win_prob"]) == pytest.approx(1.0)
+	assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
+	assert "multiclass_log_loss" in res
+	assert "rps" in res

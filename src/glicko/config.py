@@ -8,6 +8,8 @@ RatingSystem = Literal["glicko1", "glicko2"]
 RatingMode = Literal["team", "player", "hybrid"]
 PeriodMode = Literal["per_match", "per_stage", "weekly"]
 VolatilityFailPolicy = Literal["raise", "keep_sigma"]
+DrawModel = Literal["none", "ordered_logit", "empirical_gap", "market_gap", "davidson"]
+OrderedLogitRefitMode = Literal["expanding", "rolling"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,12 @@ class GlickoConfig:
     form_beta_R: float = 50.0
     form_residual_clip: float = 5.0
     form_reset_on_season: bool = True
+
+    draw_model: DrawModel = "none"
+    ordered_logit_min_matches: int = 200
+    ordered_logit_refit_mode: OrderedLogitRefitMode = "expanding"
+    ordered_logit_window_periods: int | None = None
+    ordered_logit_l2: float = 1e-3
 
     market_benchmark_enabled: bool = False
     market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
@@ -199,6 +207,35 @@ class GlickoConfig:
             raise ValueError(f"form_beta_R must be >= 0, got {self.form_beta_R!r}")
         if self.form_residual_clip <= 0.0:
             raise ValueError(f"form_residual_clip must be > 0, got {self.form_residual_clip!r}")
+
+        if self.draw_model not in ("none", "ordered_logit", "empirical_gap", "market_gap", "davidson"):
+            raise ValueError(
+                "draw_model must be one of "
+                "'none'|'ordered_logit'|'empirical_gap'|'market_gap'|'davidson', "
+                f"got {self.draw_model!r}"
+            )
+        if self.ordered_logit_min_matches <= 0:
+            raise ValueError(
+                f"ordered_logit_min_matches must be > 0, got {self.ordered_logit_min_matches!r}"
+            )
+        if self.ordered_logit_refit_mode not in ("expanding", "rolling"):
+            raise ValueError(
+                "ordered_logit_refit_mode must be 'expanding'|'rolling', "
+                f"got {self.ordered_logit_refit_mode!r}"
+            )
+        if not math.isfinite(self.ordered_logit_l2) or self.ordered_logit_l2 < 0.0:
+            raise ValueError(f"ordered_logit_l2 must be finite and >= 0, got {self.ordered_logit_l2!r}")
+        if self.ordered_logit_refit_mode == "rolling":
+            if self.ordered_logit_window_periods is None or self.ordered_logit_window_periods <= 0:
+                raise ValueError(
+                    "ordered_logit_window_periods must be a positive integer when "
+                    "ordered_logit_refit_mode == 'rolling'"
+                )
+        elif self.ordered_logit_window_periods is not None and self.ordered_logit_window_periods <= 0:
+            raise ValueError(
+                "ordered_logit_window_periods must be > 0 when provided, "
+                f"got {self.ordered_logit_window_periods!r}"
+            )
 
         if self.market_benchmark_enabled:
             if len(self.market_bookmakers) == 0:

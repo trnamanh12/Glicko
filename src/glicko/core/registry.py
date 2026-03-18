@@ -18,7 +18,7 @@ class EntityRegistry:
         age_lookup: Optional[PlayerLookup] = None,
     ):
         self.config = config
-        self.fifa_lookup = fifa_lookup
+        self.fifa_lookup = fifa_lookup 
         self.age_lookup = age_lookup
         self._states: Dict[EntityKey, EntityState] = {}
 
