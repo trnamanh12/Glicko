@@ -16,7 +16,15 @@ def test_write_current_ratings_creates_expected_columns(tmp_path):
     write_current_ratings(reg, str(out_path))
 
     df = pd.read_csv(out_path)
-    assert list(df.columns) == ["entity_type", "entity_id", "R", "RD", "sigma", "last_active_period"]
+    assert list(df.columns) == [
+        "entity_type",
+        "entity_id",
+        "R",
+        "RD",
+        "sigma",
+        "last_active_period",
+        "last_active_date",
+    ]
     assert set(df["entity_type"].unique()) == {"team"}
 
 

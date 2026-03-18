@@ -30,7 +30,7 @@ def clip_prob(p: np.ndarray | float, *, eps: float = MIN_PROB) -> np.ndarray | f
     """Clip probabilities away from 0 and 1."""
     if np.isscalar(p):
         return float(np.clip(float(p), eps, 1.0 - eps))
-    return np.clip(np.asarray(p, dtype=float), eps, 1.0 - eps)
+    return np.clip(np.asarray(p, dtype=float), eps, 1.0 - eps) # make the probailities fall in the range [eps, 1-eps]
 
 
 def logit_home_E_scalar(home_E_scalar: np.ndarray | float, *, eps: float = MIN_PROB) -> np.ndarray | float:
@@ -40,7 +40,7 @@ def logit_home_E_scalar(home_E_scalar: np.ndarray | float, *, eps: float = MIN_P
         p_f = float(p)
         return float(math.log(p_f / (1.0 - p_f)))
     arr = np.asarray(p, dtype=float)
-    return np.log(arr / (1.0 - arr))
+    return np.log(arr / (1.0 - arr)) # transform the expected score to the log-odds scale, which serves as the latent variable for the ordered logit model
 
 
 def ordered_logit_probs(
@@ -50,8 +50,8 @@ def ordered_logit_probs(
 ) -> tuple[np.ndarray | float, np.ndarray | float, np.ndarray | float]:
     """Return (p_home, p_draw, p_away) from ordered-logit parameters."""
     eta_arr = np.asarray(eta, dtype=float)
-    s1 = expit(float(theta1) - eta_arr)
-    s2 = expit(float(theta2) - eta_arr)
+    s1 = expit(float(theta1) - eta_arr)  # calculates the probability of an away win
+    s2 = expit(float(theta2) - eta_arr) 
     p_away = s1
     p_draw = np.maximum(s2 - s1, 0.0)
     p_home = np.maximum(1.0 - s2, 0.0)
@@ -119,8 +119,8 @@ def fit_ordered_logit(
     max_iter: int = 200,
 ) -> OrderedLogitParams:
     """Fit ordered-logit parameters on historical scalar predictions and outcomes."""
-    p = np.asarray(home_E_scalar, dtype=float)
-    y_arr = np.asarray(y, dtype=int)
+    p = np.asarray(home_E_scalar, dtype=float) # ensure home_E_scalar is a numpy array of floats
+    y_arr = np.asarray(y, dtype=int) # ensure y is a numpy array of integers
     if p.ndim != 1 or y_arr.ndim != 1 or p.shape != y_arr.shape:
         raise ValueError("home_E_scalar and y must be 1D arrays of the same shape")
     if p.size == 0:
@@ -143,14 +143,14 @@ def fit_ordered_logit(
 
         z1 = theta1 - eta
         z2 = theta2 - eta
-        s1 = expit(z1)
+        s1 = expit(z1) 
         s2 = expit(z2)
         p_away = np.clip(s1, eps, 1.0)
         p_draw = np.clip(s2 - s1, eps, 1.0)
         p_home = np.clip(1.0 - s2, eps, 1.0)
 
         nll = np.empty_like(x)
-        d_theta1 = np.zeros_like(x)
+        d_theta1 = np.zeros_like(x) # gradient of the negative log-likelihood with respect to theta1
         d_theta2 = np.zeros_like(x)
         d_eta = np.zeros_like(x)
 

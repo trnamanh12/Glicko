@@ -1,6 +1,7 @@
-"""Thin CLI entry point.
+"""Thin placeholder CLI.
 
-This will be expanded as core modules land (loader, orchestrator, storage).
+This module currently validates configuration only. The live research pipeline
+is exposed via `glicko.eval.backtest.run_backtest`.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ def main() -> int:
     )
 
     print("Config OK:", cfg)
-    print("Pipeline not implemented yet; proceed with modules in implementation plan.")
+    print("CLI placeholder only. Use glicko.eval.backtest.run_backtest() or evaluate_models.py.")
     return 0
 
 

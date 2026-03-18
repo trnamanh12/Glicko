@@ -70,6 +70,7 @@ class EntityRegistry:
             RD=float(rd),
             sigma=float(sigma),
             last_active_period=0, # Initialized before first match
+            last_active_date=match_date.date(),
         )
 
     def get(self, key: EntityKey) -> Optional[EntityState]:

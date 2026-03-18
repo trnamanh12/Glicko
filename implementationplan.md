@@ -27,6 +27,7 @@ This document is the **concrete build plan** for implementing the system specifi
 Incrementally add (each behind a toggle):
 - MOV update outcome (post-match only)
 - Market odds benchmark (pre-match)
+- Ordered-logit draw model for 1X2 probabilities (prediction-time only)
 - FIFA priors, position weights, age volatility (player/hybrid only)
 - Tactical covariate (pre-match)
 - Dominance weighting (post-match only)
@@ -73,6 +74,7 @@ Glicko/
         __init__.py
         mov.py
         market.py
+        draw_model.py
         fifa.py
         positions.py
         age.py
@@ -129,6 +131,8 @@ Glicko-2:
 
 V2 toggles:
 - `mov_enabled`, `mov_lambda`
+- `draw_model: "none" | "ordered_logit" | "empirical_gap" | "market_gap" | "davidson"`
+- `ordered_logit_min_matches`, `ordered_logit_refit_mode`, `ordered_logit_window_periods`, `ordered_logit_l2`
 - `market_benchmark_enabled`, `market_bookmakers`
 - `fifa_prior_enabled`, `fifa_gamma`, `fifa_F_center`, `fifa_initial_RD`
 - `position_weights_enabled`, `position_alpha_*`
@@ -347,6 +351,37 @@ Apply `home_advantage_R = H` as a **shift inside expectation only**:
     home_advantage_R: float, config: GlickoConfig,
 ) -> float`
 
+### 8.4 Ordered-logit draw model (prediction-time only)
+
+Implement the draw model as a separate extension on top of the existing scalar predictor.
+
+Recommended latent score:
+
+$$
+\eta_t = \beta \cdot \operatorname{logit}\!\left(\operatorname{clip}(home\_E\_{\text{scalar},t}, \varepsilon, 1-\varepsilon)\right)
+$$
+
+with ordered-logit probabilities:
+
+$$
+P(A)=\sigma(\theta_1-\eta_t),\quad
+P(D)=\sigma(\theta_2-\eta_t)-\sigma(\theta_1-\eta_t),\quad
+P(H)=1-\sigma(\theta_2-\eta_t)
+$$
+
+Key implementation rule:
+- `home_E_scalar` is the scalar pre-match expectation produced by the existing prediction stack before any draw model.
+- Final exported `home_E` must be recomputed from the 1X2 probabilities as `P(H) + 0.5 * P(D)`.
+- This layer must never feed back into rating updates.
+
+Suggested APIs in `src/glicko/extensions/draw_model.py`:
+- `ordered_logit_probs(eta: np.ndarray | float, theta1: float, theta2: float) -> tuple[...]`
+- `fit_ordered_logit(eta: np.ndarray, y: np.ndarray, *, l2: float) -> OrderedLogitParams`
+- `rps_1x2(p_home: np.ndarray, p_draw: np.ndarray, p_away: np.ndarray, y: np.ndarray) -> float`
+
+Suggested small dataclass:
+- `OrderedLogitParams(theta1: float, theta2: float, beta: float, n_fit: int)`
+
 ---
 
 ## 9) Period processing & orchestration (`src/glicko/core/orchestrator.py`)
@@ -426,6 +461,8 @@ Where `S` is discrete $\in \{0,0.5,1\}$ and `E` is predicted `home_E`.
 
 ### 11.3 Optional metrics
 - multiclass log loss only if you implement an explicit draw model (spec §7.2)
+- Ranked Probability Score (RPS) for ordered outcomes `{away, draw, home}`
+- per-class calibration summaries for `home_win_prob`, `draw_prob`, `away_win_prob`
 
 ---
 
@@ -436,6 +473,11 @@ Implement `run_backtest(matches_df, config) -> dict` that:
 - runs the full chronological pipeline
 - accumulates Brier score online (predict → score → update)
 - returns metric summary and paths to artifacts (optional)
+
+Ordered-logit fitting rule:
+- At the start of period `t`, fit or refresh ordered-logit parameters using only periods `< t`.
+- Freeze those parameters for all predictions in period `t`.
+- Use a minimum-history threshold (`ordered_logit_min_matches`) before fitting; before that, export only scalar `home_E` or a fallback symmetric prior.
 
 ### 12.2 Ablation runner
 Implement:
@@ -467,7 +509,32 @@ Usage:
 - Always safe as a benchmark (pre-match).
 - Optional ensemble is allowed but should be clearly separated from “pure Glicko” outputs.
 
-### 13.3 FIFA priors (`src/glicko/extensions/fifa.py`)
+### 13.3 Draw model (`src/glicko/extensions/draw_model.py`)
+
+Implement draw-model logic as an optional extension module, not inside the core Glicko update code.
+
+Responsibilities:
+- Convert scalar `home_E_scalar` into 1X2 probabilities when `draw_model == "ordered_logit"`.
+- Fit parameters chronologically with no leakage.
+- Support `expanding` or `rolling` refit windows.
+- Return diagnostics that can be written to `predictions.csv`.
+
+Recommended fitting protocol:
+1. Build a training table from already-scored historical matches with columns:
+   - `period_index`
+   - `home_E_scalar`
+   - `y_ordinal` encoded as `0=away`, `1=draw`, `2=home`
+2. Transform `home_E_scalar` to `eta_base = logit(clip(home_E_scalar, eps, 1-eps))`.
+3. Fit `beta, theta1, theta2` by penalized negative log likelihood.
+4. Warm-start each refit from the previous period’s parameters.
+5. Constrain `theta1 < theta2` via a center-width parameterization or equivalent.
+
+Important guardrails:
+- Do not use current-period outcomes when fitting parameters for that period.
+- Do not let market probabilities become the primary training target for the ordered-logit RQ4 path.
+- If fitting fails, fall back cleanly to scalar `home_E` and record the fallback in diagnostics/logging.
+
+### 13.4 FIFA priors (`src/glicko/extensions/fifa.py`)
 Implement an **as-of** lookup:
 - Load and sort attributes by `(player_api_id, date)`.
 - Keep an index/pointer per player as matches progress.
@@ -476,19 +543,19 @@ API:
 - `class PlayerAttributesLookup:`
   - `get_overall_rating(player_id: int, match_date: pd.Timestamp) -> int | None`
 
-### 13.4 Position weights (`src/glicko/extensions/positions.py`)
+### 13.5 Position weights (`src/glicko/extensions/positions.py`)
 - `classify_position(y: int) -> Literal["GK","DEF","MID","FWD"]`
 - `compute_position_weights(row, side, config) -> dict[player_id, weight]` with normalized sum 1.
 
-### 13.5 Age volatility (`src/glicko/extensions/age.py`)
+### 13.6 Age volatility (`src/glicko/extensions/age.py`)
 - `age_years(birthday: Timestamp, match_date: Timestamp) -> float`
 - `age_adjusted_sigma(...) -> float` (Glicko-2)
 - `age_adjusted_RD(...) -> float` (Glicko-1)
 
-### 13.6 Tactical covariate (`src/glicko/extensions/tactical.py`)
+### 13.7 Tactical covariate (`src/glicko/extensions/tactical.py`)
 Implement team attributes as-of lookup and compute adjustment used **only in prediction**.
 
-### 13.7 Dominance weighting (`src/glicko/extensions/dominance.py`)
+### 13.8 Dominance weighting (`src/glicko/extensions/dominance.py`)
 Compute dominance index and result-confidence weight $\omega$ used **only for update weights**.
 
 ---
@@ -541,13 +608,29 @@ Implement in the following order to keep the system always runnable:
 7) Storage writers + Brier evaluation
 8) Player mode + weighting
 9) Market benchmark columns
-10) MOV update outcome
-11) Remaining V2 extensions one-by-one
-12) Rolling-origin backtest + ablation table
+10) Ordered-logit draw model + 1X2 metrics
+11) MOV update outcome
+12) Remaining V2 extensions one-by-one
+13) Rolling-origin backtest + ablation table
 
 ---
 
-## 17) CLI (`main.py`) minimal contract
+## 17) Ordered-logit implementation sequence
+
+Implement the draw model in the following sub-steps:
+
+1. Add config fields and validation for `draw_model`, `ordered_logit_*`.
+2. Add `src/glicko/extensions/draw_model.py` with pure probability and fitting helpers.
+3. In `run_backtest()`, compute and store `home_E_scalar` before any draw model.
+4. Add a historical calibration buffer keyed by past periods only.
+5. At each period boundary, refit ordered-logit params if enough history exists.
+6. Export `home_win_prob`, `draw_prob`, `away_win_prob`, and recomputed `home_E`.
+7. Add multiclass log loss, RPS, and per-class calibration summaries.
+8. Add tests for no leakage, probability normalization, monotonicity, and fallback behavior.
+
+---
+
+## 18) CLI (`main.py`) minimal contract
 
 Provide a CLI that can:
 - choose config (or accept flags)
@@ -564,7 +647,7 @@ Suggested options:
 
 ---
 
-## 18) Acceptance criteria (definition of done)
+## 19) Acceptance criteria (definition of done)
 
 V1 done when:
 - All regression tests match spec §12.1 and §12.2
@@ -575,3 +658,4 @@ V2 extensions done when:
 - Each extension can be toggled independently
 - Ablation runner produces a table of Brier scores and deltas
 - No extension violates “no leakage” constraints (update-only vs prediction-only)
+- Ordered-logit draw model improves or at least meaningfully evaluates 1X2 quality via log loss/RPS without corrupting scalar `home_E`

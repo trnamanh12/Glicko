@@ -18,6 +18,7 @@ Supports:
 
 from __future__ import annotations
 
+from datetime import date
 import logging
 from dataclasses import asdict
 from pathlib import Path
@@ -94,11 +95,45 @@ def _ensure_periodization(matches_df: pd.DataFrame, config: GlickoConfig) -> pd.
 	return df
 
 
+def _as_match_date(value: Any) -> date:
+	"""Convert a dataframe match-date value into a plain calendar date."""
+	return pd.Timestamp(value).normalize().date()
+
+
+def _inactivity_dt_for_state(
+	state: EntityState,
+	*,
+	config: GlickoConfig,
+	current_period: int,
+	current_date: date,
+) -> float:
+	"""Map inactivity into an effective Δt used for RD / phi growth."""
+	period_dt = float(max(0, int(current_period) - int(state.last_active_period)))
+	if config.inactivity_mode == "periods":
+		return period_dt
+
+	if state.last_active_date is None:
+		return period_dt
+
+	days_since_last = (current_date - state.last_active_date).days
+	if days_since_last <= 0:
+		return 0.0
+
+	return float(
+		max(
+			0.0,
+			(float(days_since_last) - float(config.inactivity_grace_days))
+			/ float(config.inactivity_unit_days),
+		)
+	)
+
+
 def _effective_state_for_period(
 	state: EntityState,
 	*,
 	config: GlickoConfig,
 	current_period: int,
+	current_date: date,
 ) -> EntityState:
 	"""Return a copy of `state` with inactivity uncertainty applied for this period.
 
@@ -108,9 +143,12 @@ def _effective_state_for_period(
 	We intentionally do **not** update `last_active_period` here.
 	"""
 	eff = state.copy()
-	dt = int(current_period) - int(state.last_active_period)
-	if dt < 0:
-		dt = 0
+	dt = _inactivity_dt_for_state(
+		state,
+		config=config,
+		current_period=int(current_period),
+		current_date=current_date,
+	)
 
 	if dt == 0:
 		return eff
@@ -180,6 +218,7 @@ def _build_player_games(
 		if registry.get(p_key) is None:
 			p_state = registry.get_or_create(p_key, match_date=row["date"])
 			p_state.last_active_period = int(current_period)
+			p_state.last_active_date = _as_match_date(row["date"])
 
 		player_weight = weights.get(pid, 1.0 / len(player_ids))
 		result[p_key] = Game(
@@ -317,7 +356,8 @@ def run_backtest(
 					logger.warning("Ordered-logit fit failed at period %s; using scalar home_E fallback: %s", t, exc)
 					draw_model_params = None
 
-		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort")
+		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort") # rows for this period, sorted by date then match_id to ensure stable order
+		period_start_date = _as_match_date(events_t["date"].iloc[0])
 		period_draw_history: list[tuple[int, float, int]] = []
 
 		# Ensure team entities exist before snapshotting.
@@ -328,9 +368,11 @@ def run_backtest(
 			if registry.get(h_key) is None:
 				h_state = registry.get_or_create(h_key, match_date=row["date"])
 				h_state.last_active_period = int(t)
+				h_state.last_active_date = _as_match_date(row["date"])
 			if registry.get(a_key) is None:
 				a_state = registry.get_or_create(a_key, match_date=row["date"])
 				a_state.last_active_period = int(t)
+				a_state.last_active_date = _as_match_date(row["date"])
 
 		curr_season = str(events_t["season"].iloc[0])
 		curr_stage = int(events_t["stage"].iloc[0])
@@ -366,15 +408,23 @@ def run_backtest(
 		base_snapshot = registry.snapshot()
 		# Effective snapshot applies inactivity growth for *using* ratings at period start.
 		eff_snapshot: dict[EntityKey, EntityState] = {
-			k: _effective_state_for_period(v, config=config, current_period=int(t)) for k, v in base_snapshot.items()
+			k: _effective_state_for_period(
+				v,
+				config=config,
+				current_period=int(t),
+				current_date=period_start_date,
+			)
+			for k, v in base_snapshot.items()
 		}
 
 		games_by_entity: dict[EntityKey, list[Game]] = {}
+		activity_date_by_entity: dict[EntityKey, date] = {}
 
 		# 1) Predict & build games for each match in this period.
 		for _, row in events_t.iterrows(): # iterate matches in this period
 			h_key = ("team", int(row["home_team_id"]))
 			a_key = ("team", int(row["away_team_id"]))
+			match_date = _as_match_date(row["date"])
 			h_eff = eff_snapshot[h_key]
 			a_eff = eff_snapshot[a_key]
 
@@ -538,6 +588,8 @@ def run_backtest(
 						weight=float(omega),
 					)
 				)
+				activity_date_by_entity[h_key] = match_date
+				activity_date_by_entity[a_key] = match_date
 
 			# --- Player-mode games (Spec §2.4, §18) ---
 			if is_player_mode:
@@ -554,6 +606,7 @@ def run_backtest(
 				)
 				for p_key, game in home_player_games.items():
 					games_by_entity.setdefault(p_key, []).append(game)
+					activity_date_by_entity[p_key] = match_date
 
 				# Away players vs home team.
 				away_player_games = _build_player_games(
@@ -568,6 +621,7 @@ def run_backtest(
 				)
 				for p_key, game in away_player_games.items():
 					games_by_entity.setdefault(p_key, []).append(game)
+					activity_date_by_entity[p_key] = match_date
 
 		# Refresh snapshot for player entities created during game building.
 		if is_player_mode:
@@ -578,7 +632,10 @@ def run_backtest(
 					if base_state is not None:
 						base_snapshot[key] = base_state.copy()
 						eff_snapshot[key] = _effective_state_for_period(
-							base_state, config=config, current_period=int(t)
+							base_state,
+							config=config,
+							current_period=int(t),
+							current_date=period_start_date,
 						)
 
 		# 3) Compute updates from snapshot and apply simultaneously.
@@ -600,8 +657,15 @@ def run_backtest(
 					RD=float(RD_new),
 					sigma=float(base_self.sigma),
 					last_active_period=int(t),
+					last_active_date=activity_date_by_entity.get(key, period_start_date),
 				)
 			else:
+				inactivity_dt = _inactivity_dt_for_state(
+					base_self,
+					config=config,
+					current_period=int(t),
+					current_date=period_start_date,
+				)
 				R_new, RD_new, sigma_new = glicko2_period_update(
 					base_self,
 					games,
@@ -611,12 +675,16 @@ def run_backtest(
 					max_iter=config.max_iter,
 					fail_policy=config.volatility_fail_policy,
 					current_period=int(t),
+					inactivity_dt=inactivity_dt,
+					link_function=config.link_function,
+					student_t_nu=config.student_t_nu,
 				)
 				updates[key] = EntityState(
 					R=float(R_new),
 					RD=float(RD_new),
 					sigma=float(sigma_new),
 					last_active_period=int(t),
+					last_active_date=activity_date_by_entity.get(key, period_start_date),
 				)
 
 		# Apply updates.
@@ -631,6 +699,7 @@ def run_backtest(
 			cur.RD = float(new_state.RD)
 			cur.sigma = float(new_state.sigma)
 			cur.last_active_period = int(new_state.last_active_period)
+			cur.last_active_date = new_state.last_active_date
 
 		if include_historical_ratings:
 			for key, state in registry._states.items():
@@ -671,6 +740,9 @@ def run_backtest(
 		"artifacts": artifacts,
 		"config": asdict(config),
 	}
+	result["n_1x2_predictions"] = 0
+	result["multiclass_log_loss"] = float("nan")
+	result["rps"] = float("nan")
 	if config.draw_model == "ordered_logit":
 		mask = pred_df[["home_win_prob", "draw_prob", "away_win_prob"]].notna().all(axis=1)
 		result["n_1x2_predictions"] = int(mask.sum())
@@ -691,9 +763,6 @@ def run_backtest(
 					pred_df.loc[mask, "away_win_prob"].to_numpy(),
 				)
 			)
-		else:
-			result["multiclass_log_loss"] = float("nan")
-			result["rps"] = float("nan")
 	if return_predictions:
 		result["predictions"] = pred_df
 	if team_home_tracker is not None:

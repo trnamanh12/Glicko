@@ -62,7 +62,7 @@ def write_current_ratings(registry: EntityRegistry, path: str) -> None:
 	"""Write `current_ratings.csv`.
 
 	Columns (spec §9.1):
-		entity_type, entity_id, R, RD, sigma, last_active_period
+		entity_type, entity_id, R, RD, sigma, last_active_period, last_active_date
 
 	Note: `sigma` is meaningful only for Glicko-2, but we always include it for a
 	stable schema.
@@ -80,6 +80,7 @@ def write_current_ratings(registry: EntityRegistry, path: str) -> None:
 				"RD": float(st.RD),
 				"sigma": float(st.sigma) if st.sigma is not None else float("nan"),
 				"last_active_period": int(st.last_active_period),
+				"last_active_date": st.last_active_date.isoformat() if st.last_active_date is not None else "",
 			}
 		)
 
@@ -87,7 +88,7 @@ def write_current_ratings(registry: EntityRegistry, path: str) -> None:
 	if len(df) == 0:
 		# Still write an empty file with the correct header.
 		df = pd.DataFrame(
-			columns=["entity_type", "entity_id", "R", "RD", "sigma", "last_active_period"]
+			columns=["entity_type", "entity_id", "R", "RD", "sigma", "last_active_period", "last_active_date"]
 		)
 	else:
 		df = df.sort_values(["entity_type", "entity_id"], kind="mergesort")
@@ -134,4 +135,3 @@ def write_ratings_history(rows: list[dict] | pd.DataFrame, path: str) -> None:
 
 	# Default: write CSV.
 	df.to_csv(p, index=False)
-

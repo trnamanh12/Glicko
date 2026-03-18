@@ -1,22 +1,55 @@
-# Glicko (Football)
+# Glicko Football Rating System
 
-Spec-aligned implementation of **Glicko-1** and **Glicko-2** for football match data.
+Spec-first Python research codebase for deterministic Glicko-1 and Glicko-2 football rating, forecasting, and ablation studies over Premier League data.
 
-Primary references in this repo:
+## Start Here
+
+- `AGENTS.md`
 - `Specification.md`
-- `implementationplan.md`
-- `PROJECT_GUIDE.md` (high-level architecture + workflow)
+- `PROJECT_GUIDE.md`
 
-## Package layout
-Source lives under `src/glicko/`.
+## What Runs Today
 
-## Status
-Core components are implemented and covered by unit/regression tests:
+- Live orchestration entry point: `src/glicko/eval/backtest.py::run_backtest`
+- Multi-config experiment runner: `src/glicko/eval/ablation.py::run_ablation`
+- Artifact writers: `src/glicko/io/storage.py`
 
-- Match loader + periodization
-- Registry + snapshotting
-- Glicko-1 and Glicko-2 engines (including volatility solver)
-- Prediction helper (`home_E`) and storage writers
+Important placeholders:
 
-Next steps (see `implementationplan.md`) are to wire the end-to-end period loop in
-`src/glicko/core/orchestrator.py` and implement the rolling backtest/ablation runners.
+- `src/glicko/core/orchestrator.py` is not the live pipeline.
+- `main.py` is still a thin placeholder CLI, not the main research entry point.
+
+## Implemented and Tested
+
+- Glicko-1 and Glicko-2
+- team, player, and hybrid modes
+- `per_match`, `per_stage`, and `weekly` periodization
+- rolling-origin backtest
+- ordered-logit draw model
+- MOV scoring
+- market benchmark columns
+- FIFA priors
+- age-based volatility
+- position weighting
+- tactical covariates
+- dominance weighting
+- form tracking
+- team-specific home advantage
+- structural shocks
+- deterministic storage writers
+
+## Quick Usage
+
+Run the test suite:
+
+```bash
+pytest
+```
+
+Run the example ablation script:
+
+```bash
+python evaluate_models.py
+```
+
+The detailed newcomer walkthrough, architecture map, and file-by-file guide live in `PROJECT_GUIDE.md`.

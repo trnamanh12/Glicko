@@ -61,6 +61,9 @@ def run_ablation(
 				"brier": base_brier,
 				"delta_vs_baseline": 0.0,
 				"n_predictions": base_n,
+				"n_1x2_predictions": int(base_res.get("n_1x2_predictions", 0)),
+				"multiclass_log_loss": float(base_res.get("multiclass_log_loss", float("nan"))),
+				"rps": float(base_res.get("rps", float("nan"))),
 				"config": asdict(base_config),
 			}
 		)
@@ -75,6 +78,9 @@ def run_ablation(
 				"brier": float(res["brier"]),
 				"delta_vs_baseline": float(res["brier"]) - base_brier,
 				"n_predictions": int(res["n_predictions"]),
+				"n_1x2_predictions": int(res.get("n_1x2_predictions", 0)),
+				"multiclass_log_loss": float(res.get("multiclass_log_loss", float("nan"))),
+				"rps": float(res.get("rps", float("nan"))),
 				"config": asdict(cfg),
 			}
 		)

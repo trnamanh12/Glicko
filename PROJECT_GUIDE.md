@@ -1,854 +1,778 @@
 # Complete Project Guide — Glicko Football Rating System
 
-This guide is the single document you need to fully understand the project. It covers the high-level purpose, a recommended reading order, an explanation of every file, the mathematical concepts, the architecture and data flow, and the testing strategy.
+This is the main onboarding document for the repository as it exists today.
+It is written for a newcomer who wants to understand:
+
+- what code actually runs
+- what structures produce the model's behavior
+- how the modules connect
+- what each file is for
+- what to read first
+
+If you only read one guide after the spec, read this one.
 
 ---
 
-## Table of Contents
+## 1. Repository Truth Order
 
-1. [What This Project Does](#1-what-this-project-does)
-2. [Steps to Understand the Project](#2-steps-to-understand-the-project)
-3. [Every File Explained](#3-every-file-explained)
-4. [Architecture and Data Flow](#4-architecture-and-data-flow)
-5. [Key Design Principles](#5-key-design-principles)
-6. [Mathematical Concepts Reference](#6-mathematical-concepts-reference)
-7. [Configuration Reference](#7-configuration-reference)
-8. [Testing Strategy](#8-testing-strategy)
-9. [End-to-End Workflow](#9-end-to-end-workflow)
-10. [Glossary](#10-glossary)
+When two documents disagree, use this order:
 
----
+1. `Specification.md`
+2. tests under `tests/`
+3. `research.md`
+4. `PROJECT_GUIDE.md`
+5. `implementationplan.md`
+6. source code under `src/glicko/`
+7. `README.md`
 
-## 1. What This Project Does
+This order comes from `AGENTS.md` and matters. The repository is spec-first, not README-first.
 
-This project implements the **Glicko-1** and **Glicko-2** chess/sports rating systems and applies them to **Premier League football data** for a thesis.
+Two immediate consequences:
 
-### The Core Problem
-
-Given historical Premier League results, can we predict future match outcomes better than guessing?
-
-The Elo/Glicko family of rating systems works as follows:
-
-- Every team (or player) has a **rating R** — a number representing their skill level. Higher is better. The baseline is 1500.
-- Every team also has a **rating deviation RD** — a number representing how *uncertain* we are about that rating. Newly seen teams have RD ≈ 350 (very uncertain). Established teams have lower RD.
-- Glicko-2 adds a **volatility σ** — a number representing how *erratically* a team's performance fluctuates.
-
-After each match (or batch of matches), ratings are updated using the actual result vs. the predicted result. A win against a strong opponent increases your rating more than a win against a weak opponent.
-
-### What Gets Predicted
-
-Before each match, the model predicts the **expected score** (E) for the home team:
-
-```
-E = P(home win) × 1.0 + P(draw) × 0.5 + P(away win) × 0.0
-```
-
-E is a value between 0 and 1. E = 0.6 means the model thinks the home team has a 60% "expected score" — roughly, they're favored.
-
-### How Performance Is Measured
-
-The primary metric is the **Brier score** — the mean squared error between E and the actual outcome S:
-
-```
-Brier = (1/n) × Σ (S - E)²
-```
-
-Lower is better. A model that always predicts E = 0.5 achieves Brier ≈ 0.25. The goal is to beat that.
-
-### The Three Rating Modes
-
-| Mode | What gets rated | Use case |
-|------|----------------|----------|
-| `team` | Each team as a single entity | Simplest, cleanest baseline |
-| `player` | Each individual player | Uses lineup data from CSVs |
-| `hybrid` | Both teams and players in parallel | Research into player-level signal |
+- `src/glicko/eval/backtest.py::run_backtest` is the live orchestration entry point.
+- `src/glicko/core/orchestrator.py` is still a placeholder and must not be treated as the production pipeline.
 
 ---
 
-## 2. Steps to Understand the Project
+## 2. What This Repository Is
 
-Follow this sequence. Each step builds on the previous one.
+This repository is a deterministic football rating and forecasting system built around:
 
-### Step 1 — Read the specification first (30 min)
+- Glicko-1
+- Glicko-2
+- team ratings
+- player ratings
+- hybrid team+player experiments
+- rolling chronological backtesting
+- thesis extensions such as form, team-specific home advantage, tactical covariates, margin of victory, dominance weighting, FIFA priors, and ordered-logit draw calibration
 
-**File**: `Specification.md`
+The core job of the codebase is:
 
-Read sections 1–6 carefully. This is the authoritative description of *what* the code should do. The code is an implementation of this document. Understanding the spec first prevents confusion about *why* design decisions were made.
+1. load historical Premier League matches
+2. turn them into a canonical match table
+3. group matches into rating periods
+4. predict each period from pre-period information only
+5. update ratings simultaneously after the period closes
+6. evaluate the predictions
+7. optionally write stable artifacts
 
-Focus on:
-- §1: What "expected score" means (not a simple win probability)
-- §2: What columns the CSV data has
-- §3: What a "rating period" is and the three period modes
-- §5: The Glicko-1 math (the simpler algorithm)
-- §6: The Glicko-2 math (adds volatility)
-
-### Step 2 — Understand the data types (15 min)
-
-**File**: `src/glicko/types.py`
-
-There are only three core types:
-
-1. `EntityKey` — a tuple like `("team", 8634)` that uniquely identifies a team or player.
-2. `EntityState` — the rating state for one entity: `(R, RD, sigma, last_active_period)`.
-3. `Game` — one match result from one entity's perspective: who they faced, what the opponent's pre-match rating was, what the outcome was, and an optional weight.
-
-Understanding these three types makes every other file easier to read.
-
-### Step 3 — Understand configuration (10 min)
-
-**File**: `src/glicko/config.py`
-
-The `GlickoConfig` dataclass is the single source of truth for all parameters. It is frozen (immutable) and validated at construction time. Every function in the system accepts a `config` argument.
-
-Pay attention to:
-- `rating_system` — controls which algorithm runs (glicko1 or glicko2)
-- `rating_mode` — controls what gets rated (team/player/hybrid)
-- `period_mode` — controls how matches are batched (per_match/per_stage/weekly)
-- The V2 extension flags (all default to False)
-
-### Step 4 — Understand the data pipeline (20 min)
-
-**Files**: `src/glicko/data/loader.py`, `src/glicko/core/periodization.py`
-
-Read `loader.py` to see how the raw CSV is normalized into a canonical dataframe. Key columns: `match_id`, `home_team_id`, `away_team_id`, `home_goals`, `away_goals`, `S_home`, `S_away`, `date`.
-
-Read `periodization.py` to see how matches are sorted into chronological rating periods. **This deterministic sort is critical** — it ensures reproducibility.
-
-### Step 5 — Understand the registry (15 min)
-
-**File**: `src/glicko/core/registry.py`
-
-The `EntityRegistry` is the only *stateful* component in the system. It stores the current rating state for every entity. The critical method is `snapshot()` which creates a deep copy of all states — this copy is used for all calculations within a period, preventing "leakage."
-
-### Step 6 — Understand the Glicko-1 engine (20 min)
-
-**Files**: `src/glicko/core/glicko1.py`, `tests/test_glicko_regression.py`
-
-Read the pure functions in `glicko1.py`. Then run the Glicko-1 regression test mentally: two teams with equal ratings (1500), big uncertainty (350), team A wins once — A's rating goes to ≈ 1662, B's to ≈ 1338.
-
-The regression test verifies this exact scenario.
-
-### Step 7 — Understand the Glicko-2 engine and volatility solver (30 min)
-
-**Files**: `src/glicko/core/glicko2.py`, `src/glicko/core/volatility.py`
-
-Glicko-2 is more complex. It adds an internal scale (R → μ, RD → φ via a fixed factor 173.7178), and a per-entity volatility σ. The volatility solver in `volatility.py` uses the **Illinois algorithm** (a variation of regula falsi root-finding) to find the new σ' each period. This is the most mathematically complex part of the codebase.
-
-### Step 8 — Understand prediction (10 min)
-
-**File**: `src/glicko/core/predict.py`
-
-The `predict_home_E()` function computes the pre-match expected score. Key point: **home advantage is only ever applied here**, never stored in the ratings. This keeps stored ratings "neutral-venue."
-
-### Step 9 — Understand the backtest (30 min)
-
-**File**: `src/glicko/eval/backtest.py`
-
-`run_backtest()` is the main entry point for evaluating the model. It implements a rolling-origin (walk-forward) backtest: for each period T, it uses only data from periods 0..T-1 to make predictions. Read the inline comments carefully — they spell out the snapshot → predict → update cycle.
-
-### Step 10 — Understand the extensions (20 min)
-
-**Directory**: `src/glicko/extensions/`
-
-The V2 extensions are each isolated in their own file. Read them in this order (simplest to most complex):
-1. `mov.py` — replaces discrete W/D/L with a continuous score based on goal difference
-2. `market.py` — reads bookmaker odds as a benchmark (prediction-time only)
-3. `fifa.py` — initializes player ratings using FIFA Overall scores
-4. `age.py` — adjusts initial volatility based on player age
-5. `positions.py` — weights player contributions by position (GK/DEF/MID/FWD)
-6. `tactical.py` — adjusts predictions based on team tactical attributes
-7. `dominance.py` — weights match results by how convincingly they were achieved
-
-### Step 11 — Read the tests
-
-**Directory**: `tests/`
-
-The tests are executable documentation. Run the full suite and read the test code alongside the source code. Each test file focuses on one module and often contains worked numeric examples from the spec.
+The repository is not a multi-agent runtime product. The "agents" in `AGENTS.md` are contributor roles, not software components.
 
 ---
 
-## 3. Every File Explained
+## 3. What Actually Runs Today
 
-### Root Level
+### Live path
+
+The live evaluation path is:
+
+`load_matches_csv()` -> `run_backtest()` -> metrics/storage/ablation
+
+### Important current facts
+
+- Production orchestration lives in `src/glicko/eval/backtest.py`.
+- `run_ablation()` in `src/glicko/eval/ablation.py` runs multiple configs by repeatedly calling `run_backtest()`.
+- `main.py` is still a thin placeholder CLI; it validates config and prints status, but it is not the main research entry point.
+- `src/glicko/core/orchestrator.py` is a placeholder.
+- `draw_model` supports several enum values in config, but only `"none"` and `"ordered_logit"` are implemented end-to-end in `run_backtest()`.
+- Stored ratings remain neutral-venue. Home advantage and related shifts are prediction-time only.
+
+### One-screen execution graph
+
+```text
+dataset/Premier_League_Match.csv
+        |
+        v
+src/glicko/data/loader.py
+        |
+        v
+src/glicko/core/periodization.py
+        |
+        v
+src/glicko/eval/backtest.py::run_backtest
+        |
+        +--> src/glicko/core/registry.py
+        +--> src/glicko/core/predict.py
+        +--> src/glicko/core/glicko1.py
+        +--> src/glicko/core/glicko2.py
+        +--> src/glicko/core/volatility.py
+        +--> src/glicko/extensions/*.py
+        +--> src/glicko/eval/metrics.py
+        +--> src/glicko/io/storage.py
+```
+
+That graph is the real architecture to keep in your head while reading the code.
+
+---
+
+## 4. The Structures That Produce the Model's Behavior
+
+When asking "what structures produce these results?", the answer is not one file. It is a small network of data structures and pure functions.
+
+### 4.1 `GlickoConfig` controls all behavior
+
+**File:** `src/glicko/config.py`
+
+`GlickoConfig` is the configuration contract for the whole pipeline.
+
+It decides:
+
+- which rating system runs: `glicko1` or `glicko2`
+- what gets rated: `team`, `player`, or `hybrid`
+- how matches are batched: `per_match`, `per_stage`, `weekly`
+- which extensions are enabled
+- how invalid combinations are rejected
+
+If you want to know why a behavior exists, first check whether it is gated by `GlickoConfig`.
+
+### 4.2 `EntityKey`, `EntityState`, and `Game` are the core contracts
+
+**File:** `src/glicko/types.py`
+
+These three types are the structural backbone of the system.
+
+#### `EntityKey`
+
+```python
+EntityKey = tuple[Literal["team", "player"], int]
+```
+
+This is how every rated object is identified.
+
+Examples:
+
+- `("team", 8455)`
+- `("player", 30829)`
+
+#### `EntityState`
+
+```python
+EntityState(R, RD, sigma, last_active_period, last_active_date)
+```
+
+This is the full persistent rating state of one entity:
+
+- `R`: mean rating
+- `RD`: rating deviation, meaning uncertainty
+- `sigma`: volatility for Glicko-2
+- `last_active_period`: last period in which the entity played
+- `last_active_date`: calendar date of the entity's most recent match
+
+This structure produces several visible behaviors:
+
+- ratings move after wins/losses because `R` changes
+- uncertainty expands after inactivity because `RD` depends on the stored last-activity markers
+- Glicko-2 reacts differently to unstable teams because `sigma` changes
+
+#### `Game`
+
+```python
+Game(opp_key, opp_R, opp_RD, S, weight)
+```
+
+A `Game` stores one update term from one entity's perspective.
+
+The most important design choice is that `opp_R` and `opp_RD` are copied from the pre-period snapshot, not read live from the registry later. That is how the code enforces no within-period leakage.
+
+### 4.3 `EntityRegistry` is the mutable state container
+
+**File:** `src/glicko/core/registry.py`
+
+The registry owns the current live state for all entities.
+
+It is responsible for:
+
+- lazy initialization of teams and players
+- player initialization through FIFA and age lookups when enabled
+- snapshot creation via `snapshot()`
+- structural shocks via `apply_structural_shock()`
+
+Behavior created by the registry:
+
+- new teams/players appear only when first seen
+- first-seen entities do not accumulate fake inactivity before their first period
+- season and mid-season shocks can move team states without touching players
+
+### 4.4 `OrderedLogitParams`, `FormTracker`, and `TeamHomeAdvantageTracker` are side-state structures
+
+These structures are not part of the persistent registry rating state, but they still produce visible prediction behavior.
+
+#### `OrderedLogitParams`
+
+**File:** `src/glicko/extensions/draw_model.py`
+
+This dataclass stores fitted ordered-logit parameters:
+
+- `theta1`
+- `theta2`
+- `beta`
+- `n_fit`
+
+It transforms scalar `home_E` into 1X2 probabilities.
+
+#### `FormTracker`
+
+**File:** `src/glicko/extensions/form.py`
+
+This stores short-term momentum outside the rating registry.
+
+It affects prediction only. It does not change stored `R`, `RD`, or `sigma`.
+
+#### `TeamHomeAdvantageTracker`
+
+**File:** `src/glicko/extensions/team_home_advantage.py`
+
+This stores team-specific venue effects as a separate EWMA process.
+
+It affects prediction only. It does not change stored neutral-venue ratings.
+
+### 4.5 Lookup structures provide as-of historical context
+
+These modules create time-aware side information:
+
+- `PlayerAttributesLookup` in `src/glicko/extensions/fifa.py`
+- `PlayerLookup` in `src/glicko/extensions/age.py`
+- `TacticalLookup` in `src/glicko/extensions/tactical.py`
+
+These structures answer questions like:
+
+- what was this player's latest FIFA overall before this match date?
+- how old was this player on this date?
+- what was this team's latest tactical profile before this match date?
+
+They are all as-of lookups, which is critical for leakage prevention.
+
+---
+
+## 5. The Behavioral Pipeline: How Results Are Actually Produced
+
+The most important file in the repository is:
+
+- `src/glicko/eval/backtest.py`
+
+`run_backtest()` is the live pipeline. Read it as the master script that wires everything together.
+
+### Step 1. Validate the runtime mode
+
+`run_backtest()` immediately checks:
+
+- required columns exist
+- `draw_model` is supported at runtime
+- canonical dtypes are enforced
+
+This is the first place where planned-vs-implemented behavior is filtered.
+
+### Step 2. Enforce deterministic chronology
+
+`_ensure_periodization()` ensures:
+
+- `period_key`
+- `period_index`
+- stable sort by `("period_index", "date", "match_id")`
+
+This is one of the most important invariants in the repo.
+
+### Step 3. Build optional lookups and trackers
+
+Depending on config, `run_backtest()` may build:
+
+- `TacticalLookup`
+- `PlayerAttributesLookup`
+- `PlayerLookup`
+- `FormTracker`
+- `TeamHomeAdvantageTracker`
+
+These are optional edges in the architecture graph.
+
+### Step 4. Create the registry
+
+`EntityRegistry` becomes the single mutable state store for the whole backtest.
+
+At this point, the repository has:
+
+- config
+- canonical matches
+- chronology
+- optional lookup layers
+- live entity state container
+
+### Step 5. Loop over rating periods
+
+For each period `t`, the pipeline does the following in order.
+
+#### 5.1 Fit the draw model using history from earlier periods only
+
+If `draw_model == "ordered_logit"`, `_draw_history_arrays()` collects only prior chronological history and `fit_ordered_logit()` may refit the parameters.
+
+This is how 1X2 probabilities are generated without future leakage.
+
+#### 5.2 Ensure required team entities exist
+
+Teams appearing for the first time are initialized and stamped with the current period and match date as their first activity markers.
+
+#### 5.3 Handle season-boundary side processes
+
+Depending on config:
+
+- form can reset on season change
+- structural shocks can be applied at season or mid-season boundaries
+
+#### 5.4 Snapshot the registry
+
+```text
+base_snapshot = registry.snapshot()
+eff_snapshot = inactivity-adjusted copy of base_snapshot
+```
+
+This is the key design pattern of the entire system.
+
+`base_snapshot` is the raw stored state.
+
+`eff_snapshot` is the state actually used for predictions and opponents in the current period after applying inactivity growth.
+
+By default, the inactivity mapping is break-aware and calendar-based:
+
+```text
+dt_eff = max(0, (days_since_last_match - 7) / 7)
+```
+
+#### 5.5 Predict every match in the period from snapshot values only
+
+For each match, the code:
+
+1. finds `h_eff` and `a_eff`
+2. computes any tactical shift
+3. computes any team-specific home advantage
+4. calls `predict_home_E()`
+5. optionally adds form
+6. optionally maps scalar `home_E` to 1X2 via ordered logit
+7. optionally computes market benchmark columns
+
+The prediction rows written here later become:
+
+- the prediction dataframe
+- evaluation inputs
+- optional `predictions.csv`
+
+#### 5.6 Update prediction-only trackers
+
+After the prediction is recorded:
+
+- `TeamHomeAdvantageTracker` updates from the home residual
+- `FormTracker` updates from the standardized residual
+
+These updates happen online, but they do not modify stored team ratings.
+
+#### 5.7 Build update-time `Game` objects
+
+The same match now becomes one or more `Game` objects for rating updates.
+
+What gets built depends on `rating_mode`:
+
+- `team`: home team game + away team game
+- `player`: player games only
+- `hybrid`: both team games and player games
+
+Optional update-time modifications:
+
+- `mov_S_tilde()` can replace discrete `S` with continuous MOV `S_tilde`
+- `compute_dominance_weight()` can scale the update weight
+- `compute_position_weights()` can split player-side information across positions
+
+#### 5.8 Apply simultaneous updates
+
+Only after all games for the period have been built does the code compute new states.
+
+This uses:
+
+- `glicko1_period_update()` for Glicko-1
+- `glicko2_period_update()` for Glicko-2
+
+Then the updates are written back to the registry simultaneously.
+
+No match inside the same period can update the registry before the next match in that period is predicted. That is the core chronological guarantee.
+
+### Step 6. Compute metrics and optional artifacts
+
+After all periods are complete:
+
+- predictions are converted to a dataframe
+- `brier_score_expected()` is always computed
+- 1X2 log loss and RPS are computed when ordered-logit outputs exist
+- optional artifacts are written through `src/glicko/io/storage.py`
+
+---
+
+## 6. Behavior-to-Module Map
+
+If you observe a behavior in the outputs, use this table to find the code that caused it.
+
+| Behavior you observe | Main structures/modules responsible |
+|---|---|
+| Ratings increase after wins and decrease after losses | `src/glicko/core/glicko1.py`, `src/glicko/core/glicko2.py`, `src/glicko/types.py::Game` |
+| Uncertainty increases after inactivity | `src/glicko/eval/backtest.py::_effective_state_for_period`, `src/glicko/core/glicko1.py::inflate_rd_glicko1`, `src/glicko/core/glicko2.py::glicko2_period_update` |
+| Predictions inside a period do not leak from earlier matches in that same period | `EntityRegistry.snapshot()`, `base_snapshot`, `eff_snapshot`, simultaneous update logic in `run_backtest()` |
+| Home advantage shifts predictions but not stored ratings | `src/glicko/core/predict.py`, `home_advantage_R`, `src/glicko/extensions/team_home_advantage.py` |
+| Team-specific home effects emerge over time | `TeamHomeAdvantageTracker` plus its update calls inside `run_backtest()` |
+| Momentum/form changes later predictions | `src/glicko/extensions/form.py` plus prediction-time form delta inside `run_backtest()` |
+| Ordered-logit 1X2 probabilities appear | `src/glicko/extensions/draw_model.py` plus draw-model wiring in `run_backtest()` |
+| Market benchmark columns appear | `src/glicko/extensions/market.py` |
+| Player ratings use team strength as opponent aggregate | `_build_player_games()` in `src/glicko/eval/backtest.py` |
+| Player matches do not overcount information | `weight` on `Game`, uniform or `compute_position_weights()` normalized to 1 per side |
+| Big wins affect updates more strongly | `src/glicko/extensions/mov.py` |
+| Convincing or lucky wins change update weight | `src/glicko/extensions/dominance.py` |
+| Team ratings jump or uncertainty spikes at season boundaries | `EntityRegistry.apply_structural_shock()` wired from `run_backtest()` |
+| Predictions and ratings are written to deterministic schemas | `src/glicko/io/storage.py` |
+
+---
+
+## 7. Prediction-Time vs Update-Time vs Initialization-Time
+
+A newcomer should understand this separation before changing anything.
+
+| Feature | Files | When it acts | Changes stored ratings directly? |
+|---|---|---|---|
+| Global home advantage | `config.py`, `predict.py`, `backtest.py` | prediction time | no |
+| Team-specific home advantage | `team_home_advantage.py`, `backtest.py` | prediction time | no |
+| Tactical shift | `tactical.py`, `backtest.py` | prediction time | no |
+| Form factor | `form.py`, `backtest.py` | prediction time | no |
+| Ordered-logit draw model | `draw_model.py`, `backtest.py` | prediction output mapping | no |
+| Market benchmark | `market.py`, `backtest.py` | prediction benchmarking | no |
+| FIFA priors | `fifa.py`, `registry.py` | entity initialization | yes, by changing initial player state |
+| Age-based volatility | `age.py`, `registry.py` | entity initialization | yes, by changing initial player state |
+| Margin of victory | `mov.py`, `backtest.py` | update time | yes, through `Game.S` |
+| Dominance weighting | `dominance.py`, `backtest.py` | update time | yes, through `Game.weight` |
+| Position weights | `positions.py`, `_build_player_games()` | update time | yes, through player-game weights |
+| Structural shocks | `registry.py`, `backtest.py` | period boundary state mutation | yes, team entities only |
+
+That table encodes one of the main thesis architecture decisions in the repository.
+
+---
+
+## 8. Recommended Reading Order for a Newcomer
+
+Read in this exact order if you want the fastest path to real understanding.
+
+### Step 1. Read `AGENTS.md`
+
+This tells you:
+
+- which sources are authoritative
+- which invariants must never be broken
+- what the live entry point is
+- which configured features are still only planned
+
+### Step 2. Read `Specification.md`
+
+This tells you what the code is supposed to do mathematically.
+
+Pay special attention to:
+
+- canonical match record
+- rating periods and chronology
+- expected score semantics
+- Glicko-1 and Glicko-2 update rules
+- prediction-time vs update-time separation
+
+### Step 3. Read the type contracts in `src/glicko/types.py`
+
+Question answered:
+
+- what exactly is an entity?
+- what exactly is a game?
+- what data survives between periods?
+
+### Step 4. Read `src/glicko/config.py`
+
+Question answered:
+
+- which modes exist?
+- what is optional?
+- what is invalid by construction?
+
+### Step 5. Read the data boundary in `src/glicko/data/loader.py`
+
+Question answered:
+
+- what does the raw CSV become before the model sees it?
+
+### Step 6. Read `src/glicko/core/periodization.py`
+
+Question answered:
+
+- how are rating periods formed?
+- what guarantees the chronological order?
+
+### Step 7. Read `src/glicko/core/registry.py`
+
+Question answered:
+
+- where do ratings live between periods?
+- how are new entities initialized?
+- how do snapshots and shocks work?
+
+### Step 8. Read the pure math engines
+
+Files:
+
+- `src/glicko/core/glicko1.py`
+- `src/glicko/core/glicko2.py`
+- `src/glicko/core/volatility.py`
+- `src/glicko/core/predict.py`
+
+Question answered:
+
+- how does the math update one entity for one period once the games are already built?
+
+### Step 9. Read `src/glicko/eval/backtest.py`
+
+This is where the architecture becomes concrete.
+
+Question answered:
+
+- how are all the pieces wired into a live rolling backtest?
+
+### Step 10. Read extension modules in groups
+
+Initialization-time:
+
+- `src/glicko/extensions/fifa.py`
+- `src/glicko/extensions/age.py`
+
+Prediction-time:
+
+- `src/glicko/extensions/form.py`
+- `src/glicko/extensions/team_home_advantage.py`
+- `src/glicko/extensions/tactical.py`
+- `src/glicko/extensions/draw_model.py`
+- `src/glicko/extensions/market.py`
+
+Update-time:
+
+- `src/glicko/extensions/mov.py`
+- `src/glicko/extensions/dominance.py`
+- `src/glicko/extensions/positions.py`
+
+### Step 11. Read outputs and evaluation
+
+Files:
+
+- `src/glicko/eval/metrics.py`
+- `src/glicko/eval/ablation.py`
+- `src/glicko/io/storage.py`
+
+Question answered:
+
+- how are predictions scored?
+- how are experiments compared?
+- what gets written to disk?
+
+### Step 12. Read the tests as executable examples
+
+At this point the tests become much more valuable because you know what each module is trying to guarantee.
+
+---
+
+## 9. File-by-File Map
+
+This section answers "what is the purpose of each file?" in grouped form.
+
+### 9.1 Root documentation and planning files
 
 | File | Purpose |
-|------|---------|
-| `Specification.md` | **The authoritative spec** — 1,500 lines of detailed mathematical specification, data contracts, edge cases, and worked examples. If there's ever ambiguity in the code, the spec wins. |
-| `implementationplan.md` | Step-by-step implementation sequence. Historical record of the build order. |
-| `PROJECT_GUIDE.md` | This file — your complete guide to the project. |
-| `research.md` | Detailed end-to-end research report covering every component with mathematical formulas. Complementary to this guide. |
-| `README.md` | Short overview and current status. |
-| `main.py` | CLI entry point. Accepts command-line arguments, constructs a `GlickoConfig`, and triggers a backtest. Currently validates config and prints; the full pipeline runs via `run_backtest()`. |
-| `pyproject.toml` | Python package metadata, build config (using hatchling), and tool settings (pytest, mypy). Declares the package as `glicko` with source in `src/`. |
-| `requirements.txt` | Pinned dependencies: `numpy`, `pandas`, `pyarrow`, `pytest`. |
-
-### `src/glicko/` — Main Library
-
-#### `config.py`
-
-**Class**: `GlickoConfig` — a frozen dataclass (immutable after construction).
-
-Contains every tunable parameter for the system. `__post_init__` validates all values and raises `ValueError` immediately for bad configs. Key groups of fields:
-
-- **Mode flags**: `rating_system`, `rating_mode`, `period_mode`
-- **Common params**: `initial_R`, `initial_RD`, `rd_max`, `home_advantage_R`
-- **Glicko-1 params**: `c` (RD inflation constant), `q` (computed property)
-- **Glicko-2 params**: `scale`, `initial_sigma`, `tau`, `epsilon`, `max_iter`, `volatility_fail_policy`
-- **V2 flags**: `mov_enabled`, `market_benchmark_enabled`, `fifa_prior_enabled`, `age_volatility_enabled`, `position_weights_enabled`, `tactical_covariate_enabled`, `dominance_weighting_enabled`
-
-Every extension flag has corresponding parameter fields (e.g., `mov_lambda`, `fifa_gamma`, `tactical_beta`).
-
-#### `types.py`
-
-Defines the three fundamental data structures:
-
-- `EntityType = Literal["team", "player"]`
-- `EntityKey = tuple[EntityType, int]` — e.g., `("team", 8634)` or `("player", 30726)`
-- `EntityState` — a dataclass with `slots=True` for memory efficiency: `R`, `RD`, `sigma`, `last_active_period`. Has a `copy()` method for snapshot safety.
-- `Game` — a frozen (immutable) dataclass: `opp_key`, `opp_R`, `opp_RD`, `S`, `weight=1.0`. Stores opponent snapshot values, not references.
-
-### `src/glicko/data/`
-
-#### `loader.py`
-
-**Functions**:
-
-- `load_matches_csv(path)` — reads the raw CSV, renames columns to canonical names (`match_api_id` → `match_id`, etc.), parses dates, derives `S_home` (1.0/0.5/0.0) and `S_away = 1 - S_home`.
-- `derive_S_discrete(home_goals, away_goals)` — pure function returning the discrete score mapping.
-- `extract_lineup_ids(row, side)` — reads columns `{side}_player_1` through `{side}_player_11`, casts floats to ints, removes NaN/duplicates, returns sorted unique list. Used in player mode.
-
-### `src/glicko/core/`
-
-#### `glicko1.py`
-
-Pure functions implementing the Glicko-1 algorithm. No state mutation, no I/O.
-
-- `g_rd(rd_j, q)` — dampening function: reduces impact of opponents with high uncertainty.
-  ```
-  g(RD_j) = 1 / sqrt(1 + 3q²RD_j²/π²)
-  ```
-- `E_glicko1(R_i, R_j, RD_j, q)` — expected score (logistic function).
-  ```
-  E = 1 / (1 + 10^(-g(RD_j) × (R_i - R_j) / 400))
-  ```
-- `inflate_rd_glicko1(RD, c, dt, rd_max)` — grows RD during inactivity: `min(sqrt(RD² + c²×Δt), rd_max)`.
-- `glicko1_period_update(self_state, games, q)` — core update. Returns `(R_new, RD_new)`. Supports weighted games (for player mode and dominance). If no games, returns unchanged `(R, RD)`.
-
-#### `glicko2.py`
-
-Pure functions implementing the Glicko-2 algorithm. Operates on an internal scale (μ, φ) derived from external (R, RD).
-
-- `to_mu_phi(R, RD, scale)` — converts to internal scale: `μ = (R-1500)/scale`, `φ = RD/scale`.
-- `to_R_RD(mu, phi, scale)` — converts back.
-- `g_phi(phi_j)` — Glicko-2's dampening function.
-- `E_glicko2(mu_i, mu_j, phi_j)` — expected score on internal scale.
-- `compute_v(mu_i, games_internal)` — estimated variance of performance.
-- `compute_delta(mu_i, v, games_internal)` — estimated rating improvement.
-- `glicko2_period_update(...)` — full update. Steps: convert to internal scale → compute v and Δ → solve for σ' (calls `volatility.py`) → apply pre-period growth → update φ' and μ' → convert back. Returns `(R_new, RD_new, sigma_new)`.
-
-#### `volatility.py`
-
-Solves for the new volatility σ' in Glicko-2. This is a root-finding problem.
-
-- `solve_sigma_prime(sigma, phi, v, delta, tau, epsilon, max_iter, fail_policy)` — implements the **Illinois algorithm** (a fast variant of regula falsi).
-
-The function to find the root of is:
-```
-f(x) = [e^x × (Δ² - φ² - v - e^x)] / [2 × (φ² + v + e^x)²] - (x - a) / τ²
-```
-where `a = ln(σ²)`. The root `x*` gives `σ' = exp(x*/2)`.
-
-The algorithm first brackets a root (finds A, B with opposite signs), then interpolates to convergence using the Illinois modification (halves the "older" endpoint to accelerate convergence).
-
-On non-convergence: either raises an exception or silently keeps the old σ, depending on `fail_policy`.
-
-#### `predict.py`
-
-- `predict_home_E(home_state, away_state, home_advantage_R, config)` — computes E for the home team before the match.
-  - For Glicko-1: calls `E_glicko1(home_R + H, away_R, away_RD, q)`.
-  - For Glicko-2: converts both teams to internal scale, calls `E_glicko2()`.
-  - `H = home_advantage_R` is added to home team's rating **only here**, never stored.
-  - Uses **snapshot values**, never live registry values.
-
-#### `periodization.py`
-
-- `compute_period_key(df, mode)` — assigns a grouping key per row:
-  - `"per_match"`: key = `match_id` (each match is its own period)
-  - `"per_stage"`: key = `(season, stage)` tuple (one batch per league stage, ~10 matches)
-  - `"weekly"`: key = `(iso_year, iso_week)` (all matches in a calendar week)
-- `assign_period_index(df)` — converts period keys to monotonically increasing integers 0, 1, 2, ... using stable sort on `(min_date_of_group, period_key)`. Also sorts the full dataframe by `(period_index, date, match_id)` with mergesort for determinism.
-
-#### `registry.py`
-
-**Class** `EntityRegistry`:
-
-- Internal state: `_states: dict[EntityKey, EntityState]`
-- Constructor: accepts `config`, optional `fifa_lookup`, optional `age_lookup`.
-- `get_or_create(key, match_date)` — returns existing state or creates a new one with default initialization. For players with V2 extensions enabled, uses FIFA priors and/or age-adjusted σ.
-- `snapshot()` — returns `{key: state.copy() for key, state in self._states.items()}`. The deep copy is what enforces snapshot semantics — updates never touch this copy.
-- `update(key, R, RD, sigma, last_active_period)` — applies a new state to the live registry after a period completes.
-
-#### `orchestrator.py`
-
-Currently a placeholder file. The orchestration logic (period loop with snapshot → predict → update cycle) lives in `eval/backtest.py`. Once extracted, `orchestrator.py` would be the reusable period loop that `backtest.py`, a CLI run command, and future online rating tools would all call.
-
-### `src/glicko/eval/`
-
-#### `backtest.py`
-
-The most important evaluation file. Implements a **rolling-origin backtest** — the model only ever sees past data when making each prediction.
-
-**Main function**: `run_backtest(matches_df, config, *, output_dir, return_predictions, team_attributes_csv, player_csv, player_attributes_csv)`
-
-**Algorithm** (per period t):
-1. Take `registry.snapshot()` to freeze all current states.
-2. Apply inactivity growth (in an effective-state helper) to get inflated RD/φ for idle entities.
-3. For each match in period t: call `predict_home_E()` using snapshot values only. Optionally apply tactical shift. Record `(match_id, home_E, S_home)`.
-4. For each match in period t: build `Game` objects using snapshot values. Apply MOV scoring and dominance weights if enabled.
-5. For each entity that played: call `glicko1_period_update` or `glicko2_period_update`. Collect all results.
-6. Apply all results to the live registry simultaneously.
-
-**Private helper**: `_build_player_games(row, side, ...)` — extracts lineup player IDs, computes per-player weights (uniform 1/N or position-based), creates one `Game` per player.
-
-**Return value**: `{"brier": float, "n_predictions": int, "periods": int, "config": dict, "predictions": DataFrame}`.
-
-**Supports three modes**: team, player, hybrid.
-
-#### `ablation.py`
-
-- `run_ablation(matches_df, base_config, configs, *, include_baseline, team_attributes_csv, player_csv, player_attributes_csv)` — runs `run_backtest()` for the baseline and every variant config, returns a DataFrame sorted by Brier score (lowest first) with columns: `name`, `brier`, `delta_vs_baseline`, `n_predictions`, `config`.
-
-Typical use: sweep over hyperparameters (τ, λ_mov, home_advantage_R, etc.) to find the best config.
-
-#### `metrics.py`
-
-- `brier_score_expected(S, E)` — `mean((S - E)²)`. The primary evaluation metric. Lower is better.
-- `calibration_table(pred_df, bins=10)` — bins predictions into deciles, computes mean_E vs mean_S per bin. A well-calibrated model has them equal. Reveals systematic over/under-confidence.
-
-### `src/glicko/io/`
-
-#### `storage.py`
-
-Three write functions for the canonical output artifacts:
-
-- `write_predictions(df, path)` — writes `predictions.csv`. Required first 7 columns: `match_id, date, season, stage, home_team_id, away_team_id, home_E`. Sorted by `(date, match_id)`.
-- `write_current_ratings(registry, path)` — writes `current_ratings.csv`. Columns: `entity_type, entity_id, R, RD, sigma, last_active_period`. Sorted by `(entity_type, entity_id)`.
-- `write_ratings_history(rows, path)` — writes `ratings_history.parquet` (falls back to CSV if pyarrow unavailable). One row per entity per period: `period_index, entity_type, entity_id, R, RD, sigma`. Enables plotting rating trajectories.
-
-### `src/glicko/extensions/`
-
-All extensions are **disabled by default** and independently togglable via config flags. When disabled, the code path is identical to the baseline. When enabled, they add signal in one of three places: initialization, prediction, or update.
-
-#### `mov.py` — Margin-of-Victory
-
-**When**: `config.mov_enabled = True`
-**Where**: Affects `Game.S` (update-time only, never predictions)
-
-Replaces discrete W/D/L with a continuous score:
-```
-S̃ = 1 / (1 + exp(-λ × (home_goals - away_goals)))
-```
-- Equal goals → S̃ = 0.5 (unchanged)
-- 5-0 win → S̃ ≈ 0.97 (very strong signal)
-- 1-0 win → S̃ ≈ 0.67 (moderate signal)
-
-Parameter `λ = config.mov_lambda` (default 0.7) controls steepness.
-
-#### `market.py` — Betting Market Benchmark
-
-**When**: `config.market_benchmark_enabled = True`
-**Where**: Prediction-time diagnostic only, never affects rating updates
-
-- `odds_to_probs(O_H, O_D, O_A)` — converts decimal bookmaker odds to normalized probabilities (removes overround).
-- `consensus_market_probs(row, bookmakers)` — averages across multiple bookmakers.
-- `market_expected_score(p_H, p_D)` — converts to `E_market = p_H + 0.5 × p_D`.
-
-Used to compare model predictions against the betting market baseline in the predictions CSV.
-
-#### `fifa.py` — FIFA Player Rating Priors
-
-**When**: `config.fifa_prior_enabled = True`, `rating_mode = "player"` or `"hybrid"`
-**Where**: Entity initialization via `registry.get_or_create()`
-
-**Class** `PlayerAttributesLookup`:
-- Loads `Player_Attributes.csv` (columns: `player_api_id`, `date`, `overall_rating`).
-- `get_overall_rating(player_id, match_date)` — binary search (`numpy.searchsorted`) for most recent rating on/before date. LRU-cached.
-
-**Initialization formula**:
-```
-R_init   = fifa_F_center + fifa_gamma × (overall - 60)
-RD_init  = fifa_initial_RD   ← lower than default (prior reduces uncertainty)
-```
-Example: FIFA 80 → `R = 1500 + 10×(80-60) = 1700`, `RD = 200`.
-
-#### `age.py` — Age-Based Volatility
-
-**When**: `config.age_volatility_enabled = True`, `rating_mode = "player"` or `"hybrid"`
-**Where**: Entity initialization via `registry.get_or_create()`
-
-**Class** `PlayerLookup`:
-- Loads `Player.csv`, builds `player_api_id → birthday` lookup.
-
-**Initialization formula**:
-```
-σ_init = max(1e-6, base_sigma + sigma_age_adj × (age - age_pivot))
-```
-Example with defaults (`sigma_age_adj = 0.02`, `age_pivot = 24`):
-- Age 19: σ = 0.06 − 0.10 = −0.04 → clamped to **1e-6** (very stable prior for youth)
-- Age 30: σ = 0.06 + 0.12 = **0.18** (experienced player, wide performance swings allowed)
-
-#### `positions.py` — Position-Based Player Weights
-
-**When**: `config.position_weights_enabled = True`, `rating_mode = "player"` or `"hybrid"`
-**Where**: Game list construction in `backtest._build_player_games()`
-
-- `classify_position(y)` — maps Y-coordinate in team formation to GK/DEF/MID/FWD.
-- `compute_position_weights(row, side, config)` — assigns raw weight by position (`alpha_gk/def/mid/fwd`), normalizes so all 11 players sum to 1.0.
-
-Defaults: GK=0.5, DEF=1.0, MID=1.2, FWD=1.3. FWDs contribute most to rating updates; GKs least.
-
-#### `tactical.py` — Tactical Covariate
-
-**When**: `config.tactical_covariate_enabled = True`
-**Where**: Prediction-time only (added to home team's effective rating, never stored)
-
-**Class** `TacticalLookup`:
-- Loads `Team_Attributes.csv`. As-of lookup for team tactical scores.
-
-- `tactical_rating_shift_R(home_id, away_id, match_date, lookup, beta)`:
-  ```
-  ΔR = beta × (tactical_score_home - tactical_score_away)
-  ```
-  Added to `home_advantage_R` during prediction. Not stored in registry.
-
-#### `dominance.py` — Match Dominance Weighting
-
-**When**: `config.dominance_weighting_enabled = True`
-**Where**: Multiplies `Game.weight` at update time — never used in predictions
-
-- `compute_dominance_weight(row, config, score_home)` — computes a confidence weight ω:
-  1. Computes a dominance index D from in-match stats (possession, shots on target, corners):
-     ```
-     D = w1×(possession_home/100 − 0.5)
-       + w2×(shots_home − shots_away) / (total + 1)
-       + w3×(corners_home − corners_away) / (total + 1)
-     ```
-  2. Maps to weight:
-     ```
-     ω = max(0.1, 1 + κ × sign(score_home − 0.5) × D)
-     ```
-  - Win while dominating (D > 0): ω > 1 — "convincing win, emphasize it"
-  - Win while outplayed (D < 0): ω < 1 — "lucky win, discount it"
-  - Draw: sign term = 0, so ω = 1 always
-  - ω ≥ 0.1 always (match never fully ignored)
-
-### `tests/`
-
-#### `conftest.py`
-
-Adds `src/` to `sys.path` so `import glicko` works during tests without installing the package.
-
-#### `test_glicko_regression.py`
-
-The most important tests. Reproduces the **worked numeric examples** from `Specification.md §12`:
-
-- Glicko-1: team A (1500, 350) beats team B (1500, 350) once → A ≈ (1662, 290), B ≈ (1338, 290).
-- Glicko-2: same scenario but with volatility. Tests the full update cycle including σ'.
-
-If these tests pass, the core algorithms are correct.
-
-#### `test_registry.py`
-
-Tests entity initialization: default values, FIFA prior overrides, age-based σ adjustments, snapshot deep copy (modifying snapshot does not change registry).
-
-#### `test_predict.py`
-
-Tests `predict_home_E`: symmetry (equal ratings → E = 0.5), home advantage (adds to home team), correct behavior for both Glicko-1 and Glicko-2.
-
-#### `test_loader.py`
-
-Tests CSV loading (column names, date parsing, score mapping) and all three periodization modes. Verifies that `period_index` assignment is deterministic and the dataframe is correctly sorted.
-
-#### `test_volatility_solver.py`
-
-Tests the Illinois solver in isolation: convergence from a known initial state, fail-policy behavior (`"raise"` vs `"keep_sigma"`).
-
-#### `test_invariants_and_solver.py`
-
-Tests the system-level invariants: snapshot semantics, atomic period updates, neutral-venue ratings, deterministic chronology.
-
-#### `test_metrics.py`
-
-Tests `brier_score_expected` and `calibration_table` with known inputs and expected outputs.
-
-#### `test_storage.py`
-
-Tests output schema: required column ordering in `predictions.csv`, correct dtypes in `current_ratings.csv`, Parquet roundtrip for `ratings_history`.
-
-#### `test_backtest_and_ablation.py`
-
-Integration tests using a tiny synthetic dataset (2 matches, 2 teams). Verifies that `run_backtest()` returns the expected keys and `run_ablation()` returns a properly structured comparison table.
-
-#### `test_player_mode.py`
-
-Tests player-mode and hybrid-mode backtest: players are initialized, their ratings update, and the predictions are still computed using team ratings.
-
-#### `test_player_weights.py`
-
-Tests the position-weight normalization: weights sum to 1.0, position classification is correct, weights are applied in game construction.
-
-#### `test_dominance.py`
-
-Tests `compute_dominance_weight`: a dominant win yields ω > 1, a lucky win yields ω < 1, a draw yields ω = 1, missing stats yield ω = 1 (graceful fallback).
-
-#### `test_tactical_wiring.py`
-
-Tests that the tactical delta is applied at prediction time and the `tactical_delta_R` diagnostic column appears in the predictions DataFrame.
+|---|---|
+| `AGENTS.md` | Contributor operating contract: source-of-truth order, invariants, architecture facts, verification discipline. |
+| `Specification.md` | Authoritative mathematical and behavioral specification. |
+| `PROJECT_GUIDE.md` | Main onboarding guide for understanding the live repository. |
+| `research.md` | Long-form research narrative and architecture explanation. Useful, but lower priority than spec/tests. |
+| `implementationplan.md` | Historical build plan and module decomposition. Useful for intent and structure. |
+| `README.md` | Short front-door summary and link hub. |
+| `thesis_improvement_ideas.md` | Brainstormed future research directions, not current implemented behavior. |
+| `step6_step7_explanation.md` | Deep explanatory note for Glicko-1, Glicko-2, and volatility solver. |
+| `step8_step9_explained.md` | Deep explanatory note for prediction and backtest wiring. |
+| `step10_step11_explanation.md` | Deep explanatory note for extensions and tests. |
+| `a.ipynb` | Scratch notebook for local exploration; not part of the production pipeline. |
+
+### 9.2 Root runnable/helper files
+
+| File | Purpose |
+|---|---|
+| `main.py` | Thin placeholder CLI that validates config. Not the full pipeline entry point. |
+| `evaluate_models.py` | Convenience script that loads the dataset and runs an ablation experiment. |
+| `analyze_data.py` | Local data-inspection helper that prints file schemas and null patterns. |
+| `pyproject.toml` | Package metadata and tool configuration. |
+| `requirements.txt` | Python dependency list. |
+
+### 9.3 Dataset files
+
+| File | Purpose |
+|---|---|
+| `dataset/Premier_League_Match.csv` | Primary match table used for loading, prediction, and backtesting. |
+| `dataset/Player.csv` | Player identity data, including birthdays for age lookups. |
+| `dataset/Player_Attributes.csv` | Historical player attribute table used for FIFA-informed priors. |
+| `dataset/Team_Attributes.csv` | Historical team attribute table used for tactical lookups. |
+| `dataset/Team.csv` | Team reference table. |
+| `dataset/League.csv` | League reference table. |
+| `dataset/Country.csv` | Country reference table. |
+
+### 9.4 Package root
+
+| File | Purpose |
+|---|---|
+| `src/glicko/__init__.py` | Package marker. |
+| `src/glicko/config.py` | `GlickoConfig` and typed configuration enums. |
+| `src/glicko/types.py` | Core contracts: `EntityKey`, `EntityState`, `Game`. |
+
+### 9.5 Data package
+
+| File | Purpose |
+|---|---|
+| `src/glicko/data/__init__.py` | Package marker. |
+| `src/glicko/data/loader.py` | CSV normalization, `S_home`/`S_away` derivation, lineup extraction for player mode. |
+
+### 9.6 Core package
+
+| File | Purpose |
+|---|---|
+| `src/glicko/core/__init__.py` | Package marker. |
+| `src/glicko/core/periodization.py` | Computes `period_key`, assigns chronological `period_index`, enforces deterministic sort. |
+| `src/glicko/core/registry.py` | Live mutable entity store, lazy initialization, snapshots, structural shocks. |
+| `src/glicko/core/glicko1.py` | Pure Glicko-1 rating math. |
+| `src/glicko/core/glicko2.py` | Pure Glicko-2 rating math and internal/external scale conversion. |
+| `src/glicko/core/volatility.py` | Glicko-2 volatility solver. |
+| `src/glicko/core/predict.py` | Expected-score prediction helper with prediction-time home advantage. |
+| `src/glicko/core/orchestrator.py` | Placeholder module. Do not treat as live runtime behavior. |
+
+### 9.7 Evaluation package
+
+| File | Purpose |
+|---|---|
+| `src/glicko/eval/__init__.py` | Package marker. |
+| `src/glicko/eval/backtest.py` | Live rolling-origin backtest and extension wiring. |
+| `src/glicko/eval/ablation.py` | Deterministic multi-config experiment runner. |
+| `src/glicko/eval/metrics.py` | Brier score, 1X2 log loss, RPS, and calibration summaries. |
+
+### 9.8 IO package
+
+| File | Purpose |
+|---|---|
+| `src/glicko/io/__init__.py` | Package marker. |
+| `src/glicko/io/storage.py` | Deterministic writers for predictions, current ratings, and ratings history. |
+
+### 9.9 Extensions package
+
+| File | Purpose |
+|---|---|
+| `src/glicko/extensions/__init__.py` | Package marker. |
+| `src/glicko/extensions/mov.py` | Continuous margin-of-victory score used only at update time. |
+| `src/glicko/extensions/market.py` | Bookmaker-odds benchmark columns for prediction analysis only. |
+| `src/glicko/extensions/fifa.py` | As-of lookup for player overall ratings used in player initialization. |
+| `src/glicko/extensions/age.py` | Player birthday lookup and age-based initialization helpers. |
+| `src/glicko/extensions/positions.py` | Position classification and normalized player weights. |
+| `src/glicko/extensions/tactical.py` | As-of tactical lookup and home-side tactical rating shift. |
+| `src/glicko/extensions/dominance.py` | Match dominance weight based on possession statistics. |
+| `src/glicko/extensions/form.py` | Separate momentum tracker derived from standardized residuals. |
+| `src/glicko/extensions/draw_model.py` | Ordered-logit calibration layer and 1X2 helper functions. |
+| `src/glicko/extensions/team_home_advantage.py` | Team-specific home-advantage tracker. |
+
+### 9.10 Helper scripts
+
+| File | Purpose |
+|---|---|
+| `scripts/check_missing_columns.py` | Quick command-line utility to inspect null counts in selected CSV columns. |
+
+### 9.11 Tests as executable documentation
+
+| File | Purpose |
+|---|---|
+| `tests/conftest.py` | Shared pytest fixtures and setup. |
+| `tests/test_config_validation.py` | Proves invalid config combinations fail early. |
+| `tests/test_types_smoke.py` | Smoke tests for `EntityState.copy()` and `Game` defaults. |
+| `tests/test_loader.py` | Verifies canonical loading and periodization behavior. |
+| `tests/test_registry.py` | Verifies registry initialization, FIFA priors, age volatility, and snapshot behavior. |
+| `tests/test_shocks_and_snapshots.py` | Verifies structural shocks and backtest snapshot/history interactions. |
+| `tests/test_glicko_regression.py` | Numeric regression tests for Glicko-1 and Glicko-2 worked examples. |
+| `tests/test_volatility_solver.py` | Verifies volatility solver convergence and failure policies. |
+| `tests/test_invariants_and_solver.py` | Checks important monotonicity and solver invariants. |
+| `tests/test_predict.py` | Verifies expected-score prediction semantics. |
+| `tests/test_player_weights.py` | Verifies lineup extraction and position-weight normalization. |
+| `tests/test_player_mode.py` | Verifies player-mode game construction and backtest behavior. |
+| `tests/test_dominance.py` | Verifies dominance-weight helpers and gating logic. |
+| `tests/test_draw_model.py` | Verifies ordered-logit encoding, fitting, and probability outputs. |
+| `tests/test_extensions_lookup.py` | Verifies FIFA and player lookup helpers plus age calculation. |
+| `tests/test_tactical_wiring.py` | Verifies tactical shift calculations and backtest wiring. |
+| `tests/test_team_home_advantage.py` | Verifies team-home-advantage tracking and backtest effect. |
+| `tests/test_metrics.py` | Verifies metric calculations and calibration tables. |
+| `tests/test_storage.py` | Verifies artifact schemas and writers. |
+| `tests/test_backtest_and_ablation.py` | Verifies end-to-end backtest outputs, form behavior, ablation, and ordered-logit export paths. |
 
 ---
 
-## 4. Architecture and Data Flow
+## 10. Common Newcomer Questions
 
-### Layer Overview
+### Why is the stored rating neutral-venue?
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  Layer 1: Data Ingestion                                │
-│  loader.py → periodization.py                           │
-│  CSV → canonical DataFrame → sorted periods             │
-└──────────────────┬──────────────────────────────────────┘
-                   │
-┌──────────────────▼──────────────────────────────────────┐
-│  Layer 2: State Management                              │
-│  registry.py                                            │
-│  Lazy entity creation → snapshot copies                 │
-└──────────────────┬──────────────────────────────────────┘
-                   │
-┌──────────────────▼──────────────────────────────────────┐
-│  Layer 3: Pure Rating Algorithms                        │
-│  glicko1.py / glicko2.py / volatility.py / predict.py  │
-│  Functions only — no state, no I/O                      │
-└──────────────────┬──────────────────────────────────────┘
-                   │
-┌──────────────────▼──────────────────────────────────────┐
-│  Layer 4: Orchestration                                 │
-│  backtest.py (run_backtest)                             │
-│  Period loop: snapshot → predict → build games → update │
-└──────────────────┬──────────────────────────────────────┘
-                   │
-┌──────────────────▼──────────────────────────────────────┐
-│  Layer 5: Extensions (opt-in)                           │
-│  extensions/*.py → injected at init / predict / update  │
-└──────────────────┬──────────────────────────────────────┘
-                   │
-┌──────────────────▼──────────────────────────────────────┐
-│  Layer 6: Evaluation & Output                           │
-│  metrics.py / ablation.py / storage.py                  │
-└─────────────────────────────────────────────────────────┘
-```
+Because `predict_home_E()` applies home advantage only inside the expectation calculation. The registry never stores venue-inflated ratings.
 
-### The Period Loop (Core Algorithm)
+### Why can two matches in the same period not influence each other?
 
-```
-for each period t in [0, T-1]:
+Because predictions and opponent values come from `base_snapshot` / `eff_snapshot`, and updates are applied only after the whole period has been processed.
 
-  # Step 1 — Snapshot
-  snap = registry.snapshot()              # deep copy, ALL entities
-  eff  = apply_inactivity_growth(snap, t) # inflate RD/φ for idle entities
+### Where do 1X2 probabilities come from if Glicko only gives a scalar expected score?
 
-  # Step 2 — Predictions (use ONLY eff, never live registry)
-  for each match in period t:
-    ΔR_tactical = tactical_rating_shift(match) if enabled else 0
-    E_home = predict_home_E(eff[home], eff[away],
-                            H + ΔR_tactical, config)
-    record(match_id, E_home, S_home)
+From `src/glicko/extensions/draw_model.py`, not from raw Glicko math alone.
 
-  # Step 3 — Build Game lists (use ONLY eff)
-  games = {}
-  for each match in period t:
-    S_upd = mov_S_tilde(match) if mov_enabled else discrete S
-    ω     = compute_dominance_weight(match) if dom_enabled else 1.0
-    games[home_key].append(Game(opp=away, opp_R=eff[away].R,
-                                opp_RD=eff[away].RD, S=S_upd, weight=ω))
-    games[away_key].append(Game(opp=home, ..., S=1-S_upd, weight=ω))
-    # player mode: also build player games
+### How are player ratings connected to match predictions?
 
-  # Step 4 — Compute updates (pure functions, take from eff)
-  new_states = {}
-  for entity, game_list in games.items():
-    new_R, new_RD, new_sigma = glicko2_period_update(
-        eff[entity], game_list, config, t)
-    new_states[entity] = (new_R, new_RD, new_sigma)
+Predictions still use team ratings. In player mode and hybrid mode, player ratings are updated in parallel, and each player faces the opponent team aggregate in `_build_player_games()`.
 
-  # Step 5 — Apply ALL updates simultaneously
-  for entity, (R, RD, sigma) in new_states.items():
-    registry.update(entity, R, RD, sigma, last_active=t)
-```
+### What if config says `draw_model="market_gap"` or `"davidson"`?
 
-### Extension Integration Points
+Those values are declared in config but are not implemented end-to-end in `run_backtest()`. The runtime raises `NotImplementedError`.
 
-| Extension | When it fires | What it touches |
-|-----------|--------------|-----------------|
-| FIFA priors | Entity first seen | `EntityState.R`, `EntityState.RD` at init |
-| Age volatility | Entity first seen | `EntityState.sigma` at init |
-| MOV | Game list construction | `Game.S` (update signal, not prediction) |
-| Dominance | Game list construction | `Game.weight` (update weighting, not prediction) |
-| Tactical | Prediction step | Effective home rating for that match only |
-| Position weights | Player game construction | `Game.weight` per player |
-| Market odds | Post-prediction | Diagnostic column in output CSV only |
+### What creates `home_E`, `home_win_prob`, and market columns?
+
+- `home_E`: `predict_home_E()` and possibly the ordered-logit remapping
+- `home_win_prob`, `draw_prob`, `away_win_prob`: ordered-logit module
+- `market_pH`, `market_pD`, `market_pA`, `market_home_E`: market benchmark module
 
 ---
 
-## 5. Key Design Principles
+## 11. Where To Start If You Want To Change Something
 
-### Principle 1: Snapshot Semantics
-
-Before any prediction or update in period t, all entity states are frozen into a snapshot. All computations within period t read **only from this snapshot**. This prevents "within-period leakage" — where a team's updated rating after match 1 is wrongly used when predicting match 2 in the same period.
-
-```python
-# Correct (snapshot semantics)
-snap = registry.snapshot()
-E1 = predict_home_E(snap[team_a], snap[team_b], ...)
-E2 = predict_home_E(snap[team_c], snap[team_d], ...)
-update(team_a, ...), update(team_b, ...)  # after ALL predictions
-
-# Wrong (no snapshot)
-E1 = predict_home_E(registry[team_a], registry[team_b])
-update(team_a, ...)  # team_a's rating is now different!
-E2 = predict_home_E(...)  # uses updated team_a — this is leakage
-```
-
-### Principle 2: Neutral-Venue Ratings
-
-Stored ratings `R` are always "neutral-venue" — they do not bake in any home advantage. Home advantage is added only in `predict_home_E()` and never persisted. Benefits:
-
-- Ratings are directly comparable regardless of who was home/away.
-- The home advantage effect can be ablated as a single scalar.
-- Historical ratings reflect "true strength."
-
-### Principle 3: Pure Functions for Rating Math
-
-`glicko1_period_update()` and `glicko2_period_update()` are completely pure: they take values in, return values out. No global state, no I/O, no side effects. This makes them:
-
-- Independently testable with numeric regression tests.
-- Composable with any orchestration layer.
-- Safe to call in parallel.
-
-### Principle 4: Immutable Game Records
-
-`Game` is a frozen dataclass that stores `opp_R` and `opp_RD` directly (snapshot values), not a reference to the opponent's mutable `EntityState`. If it stored a reference, the snapshot semantics would be undermined. This is enforced at the data-structure level.
-
-### Principle 5: Deterministic Chronology
-
-All matches are sorted by `(period_index, date, match_id)` using stable sort (mergesort). Given the same input CSV, the system always produces **bit-identical output**. This matters for reproducibility in a thesis context.
-
-### Principle 6: V2 Extensions Don't Touch Baseline Code Paths
-
-When all V2 flags are `False`, the code path is identical to V1 baseline. Extensions are injected at clean seam points (initialization, prediction, game list construction). Disabling all extensions and re-running produces the exact same result as running without any extension code present.
+| If you want to change... | Start here |
+|---|---|
+| config surface or feature gating | `src/glicko/config.py` and `tests/test_config_validation.py` |
+| canonical match schema | `src/glicko/data/loader.py` and `tests/test_loader.py` |
+| chronology or period grouping | `src/glicko/core/periodization.py` and `tests/test_loader.py` |
+| state lifecycle / shocks / initialization | `src/glicko/core/registry.py`, `tests/test_registry.py`, `tests/test_shocks_and_snapshots.py` |
+| core rating math | `src/glicko/core/glicko1.py`, `src/glicko/core/glicko2.py`, `src/glicko/core/volatility.py`, regression tests |
+| prediction semantics | `src/glicko/core/predict.py` and `tests/test_predict.py` |
+| the live pipeline | `src/glicko/eval/backtest.py` and `tests/test_backtest_and_ablation.py` |
+| experiment comparisons | `src/glicko/eval/ablation.py` |
+| output metrics | `src/glicko/eval/metrics.py` and `tests/test_metrics.py` |
+| file outputs / schemas | `src/glicko/io/storage.py` and `tests/test_storage.py` |
+| a specific extension | the relevant file under `src/glicko/extensions/` and its dedicated tests |
 
 ---
 
-## 6. Mathematical Concepts Reference
+## 12. Final Mental Model
 
-### Glicko-1 Formulas
+The repository becomes much easier once you reduce it to five layers:
 
-| Symbol | Formula | Meaning |
-|--------|---------|---------|
-| q | `ln(10) / 400 ≈ 0.005756` | Conversion constant |
-| g(RD_j) | `1 / sqrt(1 + 3q²RD_j²/π²)` | Dampens influence of uncertain opponents |
-| E_ij | `1 / (1 + 10^(-g(RD_j)×(R_i-R_j)/400))` | Expected score for i vs j |
-| d² | `1 / (q² × Σ w_j × g(RD_j)² × E_ij×(1-E_ij))` | Fisher information precision |
-| RD' | `sqrt(1 / (1/RD² + 1/d²))` | Updated deviation (always decreases after playing) |
-| R' | `R + (q/(1/RD²+1/d²)) × Σ w_j × g(RD_j) × (S_j - E_ij)` | Updated rating |
-| RD inactivity | `min(sqrt(RD² + c²×Δt), rd_max)` | Grows uncertainty during idle periods |
+1. **Contracts**
+   `config.py`, `types.py`
 
-### Glicko-2 Formulas
+2. **Data boundary**
+   `loader.py`, `periodization.py`
 
-| Symbol | Formula | Meaning |
-|--------|---------|---------|
-| μ | `(R - 1500) / scale` | Internal mean rating |
-| φ | `RD / scale` | Internal deviation |
-| g(φ_j) | `1 / sqrt(1 + 3φ_j²/π²)` | Dampening on internal scale |
-| E_ij | `1 / (1 + exp(-g(φ_j)×(μ_i-μ_j)))` | Expected score on internal scale |
-| v | `1 / (Σ w_j × g(φ_j)² × E_ij×(1-E_ij))` | Estimated performance variance |
-| Δ | `v × Σ w_j × g(φ_j) × (S_j - E_ij)` | Estimated improvement |
-| σ' | root of f(x) via Illinois | New volatility |
-| φ* (active) | `sqrt(φ² + Δt × σ'²)` | Pre-update deviation with new volatility |
-| φ* (inactive) | `sqrt(φ² + Δt × σ²)` | Pre-update deviation with old volatility |
-| φ' | `1 / sqrt(1/φ*² + 1/v)` | Final deviation after incorporating evidence |
-| μ' | `μ + φ'² × Σ w_j × g(φ_j) × (S_j - E_ij)` | Final rating |
+3. **Persistent state**
+   `registry.py`
 
-### Volatility Solver
+4. **Pure math and optional side models**
+   `glicko1.py`, `glicko2.py`, `volatility.py`, `predict.py`, `extensions/*.py`
 
-The objective function (find x such that f(x) = 0):
-```
-f(x) = [e^x × (Δ² - φ² - v - e^x)] / [2 × (φ² + v + e^x)²]
-       - (x - a) / τ²
+5. **System wiring**
+   `backtest.py`, `ablation.py`, `metrics.py`, `storage.py`
 
-where a = ln(σ²)
-```
-
-Illinois algorithm produces `σ' = exp(A/2)` where A is the converged bracket endpoint.
-
-### Extension Formulas
-
-| Extension | Formula |
-|-----------|---------|
-| MOV S̃ | `1 / (1 + exp(-λ×(home_goals - away_goals)))` |
-| Market E | `pH + 0.5×pD` |
-| Market odds normalization | `p_k = (1/O_k) / Σ (1/O_j)` |
-| FIFA R init | `fifa_F_center + fifa_gamma × (overall - 60)` |
-| Age σ init | `max(1e-6, base_sigma + sigma_age_adj × (age - age_pivot))` |
-| Position weight | `α_pos / Σ α_i` (normalized) |
-| Tactical ΔR | `beta × (score_home - score_away)` |
-| Dominance ω | `max(0.1, 1 + κ × sign(S - 0.5) × D)` |
-| Dominance D | `w1×(poss/100-0.5) + w2×(shots_diff/total+1) + w3×(corners_diff/total+1)` |
-
----
-
-## 7. Configuration Reference
-
-### Minimal Valid Configs
-
-**Glicko-2 team mode (simplest)**:
-```python
-cfg = GlickoConfig(rating_system="glicko2")
-```
-
-**Glicko-1 team mode** (requires `c`):
-```python
-cfg = GlickoConfig(rating_system="glicko1", c=50.0)
-```
-
-**Glicko-2 with MOV and home advantage**:
-```python
-cfg = GlickoConfig(
-    rating_system="glicko2",
-    home_advantage_R=50.0,
-    mov_enabled=True,
-    mov_lambda=0.7,
-)
-```
-
-**Glicko-2 player mode with FIFA priors and position weights**:
-```python
-cfg = GlickoConfig(
-    rating_system="glicko2",
-    rating_mode="player",
-    fifa_prior_enabled=True,
-    position_weights_enabled=True,
-)
-```
-
-### Validation Rules (will raise ValueError if violated)
-
-| Rule | Why |
-|------|-----|
-| `c` must be set when `rating_system="glicko1"` | Glicko-1 requires the RD inflation constant |
-| `initial_RD <= rd_max` | Initial deviation can't exceed the max cap |
-| `position_weights_enabled` requires `rating_mode` to be `"player"` or `"hybrid"` | Position weights only make sense for player entities |
-| All numeric params must be finite and positive (except `home_advantage_R`, `tactical_beta`) | Algorithmic correctness |
-
----
-
-## 8. Testing Strategy
-
-### Run All Tests
-
-```bash
-cd /home/trnmah/programming/thesis/demo/Glicko
-python -m pytest tests/ -v
-```
-
-### Test Categories
-
-**Regression tests** (most important) — test correctness of the core algorithms against known numeric values from the spec:
-- `test_glicko_regression.py`
-
-**Invariant tests** — test system-level properties (snapshot semantics, determinism, etc.):
-- `test_invariants_and_solver.py`
-
-**Component tests** — test individual modules in isolation:
-- `test_registry.py`, `test_predict.py`, `test_loader.py`, `test_metrics.py`, `test_storage.py`, `test_volatility_solver.py`
-
-**Integration tests** — test multiple modules working together:
-- `test_backtest_and_ablation.py`, `test_player_mode.py`
-
-**Extension tests** — test V2 features:
-- `test_dominance.py`, `test_tactical_wiring.py`, `test_player_weights.py`
-
-### What Makes a Test "Good" Here
-
-- References a section of `Specification.md` (making the spec executable)
-- Tests boundary conditions (no games, missing stats, player with no FIFA data)
-- Checks invariants (E in [0,1], RD decreases after playing, weights sum to 1)
-
----
-
-## 9. End-to-End Workflow
-
-```
-# 1. Load and prepare data
-df = load_matches_csv("dataset/Premier_League_Match.csv")
-# df has: match_id, date, season, stage, home_team_id, away_team_id,
-#         home_goals, away_goals, S_home, S_away
-
-# 2. Choose a configuration
-cfg = GlickoConfig(
-    rating_system="glicko2",
-    period_mode="per_match",
-    home_advantage_R=50.0,
-    tau=0.5,
-)
-
-# 3. Run backtest (handles all period logic, predictions, updates)
-result = run_backtest(df, cfg, output_dir="output/", return_predictions=True)
-
-print(f"Brier score: {result['brier']:.4f}")     # e.g. 0.2310
-print(f"Predictions: {result['n_predictions']}")  # e.g. 3040
-# output/ now contains predictions.csv, current_ratings.csv, ratings_history.parquet
-
-# 4. Run ablation to compare configurations
-variants = {
-    "no_home_adv": GlickoConfig(rating_system="glicko2", home_advantage_R=0.0),
-    "with_mov":    GlickoConfig(rating_system="glicko2", mov_enabled=True),
-    "tau_03":      GlickoConfig(rating_system="glicko2", tau=0.3),
-}
-comparison = run_ablation(df, cfg, variants, include_baseline=True)
-print(comparison[["name", "brier", "delta_vs_baseline"]])
-#            name    brier  delta_vs_baseline
-# 0      baseline  0.2310              0.000
-# 1      with_mov  0.2298             -0.001
-# 2    no_home_adv 0.2341             +0.003
-# 3        tau_03  0.2315             +0.001
-```
-
----
-
-## 10. Glossary
-
-| Term | Definition |
-|------|-----------|
-| **Entity** | The thing being rated — a team (in team mode) or a player (in player mode). Identified by an `EntityKey = (type, id)`. |
-| **Rating (R)** | Mean skill estimate. Default starting value: 1500. Neutral-venue (no home/away bias). |
-| **Rating Deviation (RD / φ)** | Uncertainty about R. High RD = uncertain. Low RD = confident. Decreases after playing, increases during inactivity. |
-| **Volatility (σ)** | Glicko-2 only. How erratically an entity's performance fluctuates. Updated each period. |
-| **Expected Score (E)** | Model prediction. `E = P(win)×1 + P(draw)×0.5 + P(loss)×0`. Lives in [0,1]. E=0.5 means equal expected outcome. |
-| **Rating Period** | The batch unit for updates. All matches in a period use a pre-period snapshot. Options: per match, per stage (≈10 matches), or weekly. |
-| **Snapshot** | A deep copy of all entity states frozen at the start of a period. Used for all predictions and game construction within that period. Prevents leakage. |
-| **Inactivity Growth** | RD/φ increases when an entity hasn't played. Represents growing uncertainty about their current strength. |
-| **Brier Score** | Evaluation metric: `mean((S - E)²)`. Lower is better. Random predictor (E=0.5 always) ≈ 0.25. |
-| **Calibration** | Does E=0.6 correspond to 60% home win rate? A calibrated model's predictions match observed frequencies. |
-| **MOV** | Margin of Victory. Replaces {0, 0.5, 1} with a continuous score based on goal difference. Affects updates only. |
-| **Dominance (ω)** | Confidence weight on a match result based on in-game stats. Upweights convincing results, downweights lucky ones. |
-| **Home Advantage (H)** | Added to home team's effective rating at prediction time only. Never stored. |
-| **Neutral-Venue** | Stored ratings assume no home/away bias. True skill estimate. |
-| **Glicko-1** | The simpler algorithm. Tracks R and RD only. |
-| **Glicko-2** | The full algorithm. Adds volatility σ. Converts to internal scale (μ, φ) for computation. |
-| **Illinois Solver** | Root-finding algorithm (modified regula falsi) used to solve for σ' in Glicko-2. |
-| **Ablation Study** | Systematic comparison of multiple model configurations to identify which features contribute to prediction accuracy. |
-| **Rolling-Origin Backtest** | Evaluation method: for each match, predict using only past data. No look-ahead. |
-
----
-
-*This guide reflects the current state of the project as of February 2026. Every component listed under `src/glicko/` is fully implemented and tested except `orchestrator.py` (placeholder), which is superseded by the orchestration logic inside `eval/backtest.py`.*
+If you understand those five layers and the distinction between prediction-time and update-time behavior, you understand the codebase.

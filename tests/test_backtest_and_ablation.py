@@ -117,3 +117,51 @@ def test_ordered_logit_draw_model_exports_probabilities_and_metrics():
 	assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
 	assert "multiclass_log_loss" in res
 	assert "rps" in res
+
+
+def test_ordered_logit_draw_model_supports_student_t_scalar_link():
+	cfg = GlickoConfig(
+		rating_system="glicko2",
+		rating_mode="team",
+		period_mode="per_match",
+		draw_model="ordered_logit",
+		ordered_logit_min_matches=3,
+		link_function="student_t",
+		student_t_nu=7.0,
+	)
+	res = run_backtest(_draw_model_matches_df(), cfg, return_predictions=True)
+	pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+	assert int(res["n_1x2_predictions"]) == 1
+	last = pred.iloc[-1]
+	assert float(last["home_win_prob"]) + float(last["draw_prob"]) + float(last["away_win_prob"]) == pytest.approx(1.0)
+	assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
+	assert "multiclass_log_loss" in res
+	assert "rps" in res
+
+
+def test_run_ablation_surfaces_1x2_metrics_for_student_t_variants():
+	base = GlickoConfig(
+		rating_system="glicko2",
+		rating_mode="team",
+		period_mode="per_match",
+		draw_model="ordered_logit",
+		ordered_logit_min_matches=3,
+	)
+	variants = {
+		"student_t_nu_7": GlickoConfig(
+			rating_system="glicko2",
+			rating_mode="team",
+			period_mode="per_match",
+			draw_model="ordered_logit",
+			ordered_logit_min_matches=3,
+			link_function="student_t",
+			student_t_nu=7.0,
+		),
+	}
+	tab = run_ablation(_draw_model_matches_df(), base, variants, include_baseline=True)
+
+	assert "student_t_nu_7" in set(tab["name"])
+	assert set(["n_1x2_predictions", "multiclass_log_loss", "rps"]).issubset(tab.columns)
+	variant_row = tab.loc[tab["name"] == "student_t_nu_7"].iloc[0]
+	assert int(variant_row["n_1x2_predictions"]) == 1

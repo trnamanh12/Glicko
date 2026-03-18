@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from dataclasses import dataclass
 from typing import Literal
 
@@ -19,6 +20,7 @@ class EntityState:
     RD: float
     sigma: float
     last_active_period: int
+    last_active_date: date | None = None
 
     def copy(self) -> "EntityState":
         return EntityState(
@@ -26,6 +28,7 @@ class EntityState:
             RD=float(self.RD),
             sigma=float(self.sigma),
             last_active_period=int(self.last_active_period),
+            last_active_date=self.last_active_date,
         )
 
 

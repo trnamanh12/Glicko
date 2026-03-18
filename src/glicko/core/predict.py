@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from glicko.config import GlickoConfig, RatingSystem
 from glicko.core.glicko1 import E_glicko1
-from glicko.core.glicko2 import E_glicko2, to_mu_phi
+from glicko.core.glicko2 import to_mu_phi
+from glicko.core.link import glicko2_expected_score
 from glicko.types import EntityState
 
 
@@ -43,6 +44,14 @@ def predict_home_E(
 	if rating_system == "glicko2":
 		mu_home, _phi_home = to_mu_phi(home_state.R + H, home_state.RD, config.scale)
 		mu_away, phi_away = to_mu_phi(away_state.R, away_state.RD, config.scale)
-		return float(E_glicko2(mu_home, mu_away, phi_away))
+		return float(
+			glicko2_expected_score(
+				mu_home,
+				mu_away,
+				phi_away,
+				link_function=config.link_function,
+				student_t_nu=config.student_t_nu,
+			)
+		)
 
 	raise ValueError(f"Unsupported rating_system: {rating_system!r}")

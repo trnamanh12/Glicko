@@ -142,7 +142,7 @@ $$
 - Convert to integer `player_api_id` where possible.
 - Remove nulls.
 - De-duplicate within a team for that match.
-
+w
 Data requirement:
 
 - Lineup player IDs in this dataset may appear as floats (e.g., `30726.0`). Implement parsing as: if value is null/NaN, drop; else cast to `int` safely.
@@ -204,10 +204,26 @@ The implementation must expose `period_mode` and store a `period_index` integer 
 
 ### 3.3 Inactivity
 
-An entity tracks `last_active_period`.
+An entity tracks:
+
+- `last_active_period`
+- `last_active_date`
 
 - Glicko-1 uses an explicit RD inflation rule with constant $c$.
-- Glicko-2 increases uncertainty via the $\phi^*$ step every period; for multiple inactive periods, apply that growth repeatedly or use the closed form in Section 6.7.
+- Glicko-2 increases uncertainty via the $\phi^*$ step.
+- The implementation must support two inactivity mappings:
+  - `periods`: $\Delta t =$ elapsed rating periods
+  - `days_break_aware` (default): use elapsed calendar days with a grace window:
+
+$$
+\Delta t_{\text{eff}} = \max\left(0,\; \frac{\text{days\_since\_last\_match} - \text{inactivity\_grace\_days}}{\text{inactivity\_unit\_days}}\right)
+$$
+
+Default recommendation:
+
+- `inactivity_mode = "days_break_aware"`
+- `inactivity_grace_days = 7`
+- `inactivity_unit_days = 7`
 
 ---
 
@@ -226,8 +242,17 @@ An entity tracks `last_active_period`.
 Recommended additional toggles:
 
 - `rating_system`: `glicko1 | glicko2`
+- `inactivity_mode = periods | days_break_aware`
+- `inactivity_grace_days = 7`
+- `inactivity_unit_days = 7`
+- `link_function = logistic | student_t`
 - `cap_rd_after_glicko2 = true|false` (if true, apply `rd_max` after converting back)
 - `min_prob = 1e-15` (for evaluation only; avoid clamping inside rating updates)
+- `draw_model = none | ordered_logit | empirical_gap | market_gap | davidson`
+- `ordered_logit_min_matches` (minimum chronological history before fitting)
+- `ordered_logit_refit_mode = expanding | rolling`
+- `ordered_logit_window_periods` (used only if rolling refit is selected)
+- `ordered_logit_l2` (small regularization for stable chronological refits)
 
 ### 4.2 Glicko-1 specific
 
@@ -236,7 +261,7 @@ Recommended additional toggles:
 
 Calibration requirement for `c`:
 
-Pick target: “RD grows from $RD_{low}$ to $RD_{max}$ over $T$ inactive periods”. Then:
+Pick target: “RD grows from $RD_{low}$ to $RD_{max}$ over $T$ effective inactivity units”. Then:
 
 $$
 c = \sqrt{\frac{RD_{max}^2 - RD_{low}^2}{T}}
@@ -245,13 +270,18 @@ $$
 Default recommendation (explicitly configurable):
 
 - `RD_low = 50`
-- `T = 50` periods (if per_stage; adjust if per_match)
+- `T = 50` effective units
+- under `days_break_aware`, one effective unit is one extra week beyond the 7-day grace window
 
 ### 4.3 Glicko-2 specific
 
 - Scale constant $s = 173.7178$
 - `initial_sigma = 0.06`
 - `tau` (system constant), recommended range $[0.3, 1.2]$
+- `link_function = "logistic"` by default
+- `student_t_nu = 7.0` for the experimental Student-t link
+- In v1, `link_function = "student_t"` is allowed only with `rating_system = "glicko2"`
+- `student_t_nu` must be finite and $> 2.0$
 - Volatility solver:
   - `epsilon = 1e-6`
   - `max_iter = 100`
@@ -298,11 +328,23 @@ $$
 
 ### 5.3 RD inflation (inactivity)
 
-Before computing updates for the current period, inflate each entity’s RD based on elapsed periods $\Delta t$:
+Before computing updates for the current period, inflate each entity’s RD based on effective inactivity $\Delta t$.
+
+Default break-aware mapping:
+
+$$
+\Delta t_{\text{eff}} = \max\left(0,\; \frac{\text{days\_since\_last\_match} - 7}{7}\right)
+$$
+
+Then:
 
 $$
 RD \leftarrow \min\left(\sqrt{RD^2 + c^2 \Delta t},\ RD_{max}\right)
 $$
+
+Legacy / ablation mode:
+
+- `inactivity_mode = "periods"` uses $\Delta t =$ elapsed rating periods.
 
 ### 5.4 Period update
 
@@ -361,6 +403,10 @@ $$
 
 ### 6.3 Helper functions
 
+In v1, Glicko-2 supports two paired-comparison links selected by `link_function`.
+
+**Logistic (default)**
+
 For opponent deviation $\phi_j$:
 
 $$
@@ -373,16 +419,64 @@ $$
 E_{ij} = \frac{1}{1+\exp\left(-g(\phi_j)(\mu_i-\mu_j)\right)}
 $$
 
+This is the canonical Glicko-2 path and must preserve existing behavior exactly.
+
+**Student-t (experimental, Glicko-2 only)**
+
+For opponent deviation $\phi_j$ and degrees of freedom $\nu > 2$:
+
+$$
+g_t(\phi_j;\nu)=\frac{1}{\sqrt{1+\frac{3(\nu-2)}{\nu\pi^2}\phi_j^2}}
+$$
+
+Define
+
+$$
+z_{ij}=g_t(\phi_j;\nu)(\mu_i-\mu_j)
+$$
+
+and the expected score
+
+$$
+E_{ij}=T_\nu(z_{ij})
+$$
+
+where $T_\nu$ is the Student-t CDF with $\nu$ degrees of freedom.
+
+For generic formulas below, let $g_{\text{link},ij}$ denote the active link attenuation and let $I_{ij}$ denote the active Fisher-information term:
+
+$$
+I_{ij}=
+\begin{cases}
+E_{ij}(1-E_{ij}) & \text{for logistic}\\[4pt]
+\dfrac{f_\nu(z_{ij})^2}{E_{ij}(1-E_{ij})} & \text{for Student-t}
+\end{cases}
+$$
+
+where $f_\nu$ is the Student-t PDF.
+
 ### 6.4 Step 1: variance $v$
 
 $$
-v = \left[\sum_{j=1}^m g(\phi_j)^2 E_{ij}(1-E_{ij})\right]^{-1}
+v = \left[\sum_{j=1}^m w_{ij}\, g_{\text{link},ij}^2\, I_{ij}\right]^{-1}
 $$
 
 ### 6.5 Step 2: delta $\Delta$
 
+Let the shared score multiplier be
+
 $$
-\Delta = v \sum_{j=1}^m g(\phi_j)(S_{ij}-E_{ij})
+\kappa_{ij}=
+\begin{cases}
+g(\phi_j) & \text{for logistic}\\[4pt]
+g_t(\phi_j;\nu)\dfrac{f_\nu(z_{ij})}{E_{ij}(1-E_{ij})} & \text{for Student-t}
+\end{cases}
+$$
+
+Then
+
+$$
+\Delta = v \sum_{j=1}^m w_{ij}\,\kappa_{ij}(S_{ij}-E_{ij})
 $$
 
 ### 6.6 Step 3: volatility update (Illinois algorithm)
@@ -423,7 +517,7 @@ $$
 \phi^* = \sqrt{\phi^2 + \sigma^2}
 $$
 
-If the entity is inactive for multiple periods $\Delta t$, you must apply this growth across periods.
+If the entity is inactive for effective duration $\Delta t$, you must apply this growth across that duration.
 
 Allowed implementations:
 
@@ -445,7 +539,7 @@ $$
 $$
 
 $$
-\mu' = \mu + \phi'^2 \sum_{j=1}^m w_{ij}\, g(\phi_j)(S_{ij}-E_{ij})
+\mu' = \mu + \phi'^2 \sum_{j=1}^m w_{ij}\,\kappa_{ij}(S_{ij}-E_{ij})
 $$
 
 If the entity has no games in the period:
@@ -468,7 +562,7 @@ Same as Glicko-1: snapshot pre-period states, compute all game terms from the sn
 For each match, compute the **pre-match expected score** for the home side:
 
 - Glicko-1: $E$ from Section 5.2
-- Glicko-2: $E$ from Section 6.3
+- Glicko-2: $E$ from Section 6.3 using the configured `link_function`
 
 If applying home advantage $H$:
 
@@ -484,7 +578,50 @@ If you want `home_win_prob`, `draw_prob`, `away_win_prob`, you must add a draw m
 
 Acceptable approaches (choose one and document it in config):
 
-1) **Empirical draw mapping**: fit $\Pr(\text{draw} \mid |\Delta R|)$ from training data using bins or a logistic curve; then set:
+1) **Ordered logit calibration layer (recommended for this repository)**:
+
+Define `home_E_scalar` as the model's existing scalar pre-match expected score **before** any draw model is applied, after all enabled prediction-time shifts (home advantage, tactical, form, team-specific home advantage, etc.). The active paired-comparison link (`logistic` or the experimental Student-t Glicko-2 link) changes this scalar only; it does not change the role of the draw model. Then define a latent score
+
+$$
+\eta_t = \beta \cdot \operatorname{logit}\!\left(\operatorname{clip}(home\_E\_{\text{scalar},t}, \varepsilon, 1-\varepsilon)\right)
+$$
+
+with $\beta > 0$ learned chronologically. The ordered-logit probabilities are:
+
+$$
+\Pr(\text{away win}) = \sigma(\theta_1 - \eta_t)
+$$
+
+$$
+\Pr(\text{draw}) = \sigma(\theta_2 - \eta_t) - \sigma(\theta_1 - \eta_t)
+$$
+
+$$
+\Pr(\text{home win}) = 1 - \sigma(\theta_2 - \eta_t)
+$$
+
+with $\theta_1 < \theta_2$ and $\sigma(x)=1/(1+e^{-x})$.
+
+Requirements:
+
+- Fit parameters using only matches strictly before the prediction period.
+- Freeze the fitted parameters for the entire current period.
+- Treat this as a **prediction-time only** layer; it must not change Glicko updates.
+- Export final `home_E` as:
+
+$$
+home\_E = \Pr(\text{home win}) + 0.5\Pr(\text{draw})
+$$
+
+The direct latent-score form
+
+$$
+\eta_t = \beta \, g(\phi_{\text{away}})\,(\mu_{\text{home}}-\mu_{\text{away}} + H/s)
+$$
+
+is also acceptable, but the `logit(home_E_scalar)` form is preferred in this codebase because it works uniformly for Glicko-1, Glicko-2, and any enabled prediction-time covariates.
+
+2) **Empirical draw mapping**: fit $\Pr(\text{draw} \mid |\Delta R|)$ from training data using bins or a logistic curve; then set:
 
 $$
 \Pr(\text{home win}) = (1-\Pr(\text{draw}))\cdot p
@@ -496,7 +633,13 @@ $$
 
 where $p$ is derived from $E$ (or directly from rating diff) and is symmetric.
 
-2) **Davidson extension (tie parameter)**: a principled paired-comparison model with an explicit draw propensity parameter. (If you choose this, specify the exact likelihood and fitting procedure.)
+3) **Davidson extension (tie parameter)**: a principled paired-comparison model with an explicit draw propensity parameter. (If you choose this, specify the exact likelihood and fitting procedure.)
+
+When a draw model is enabled:
+
+- `home_E` remains the required output field.
+- `home_E` must equal the expectation implied by the exported 1X2 probabilities.
+- `home_E_scalar` may be exported as an optional diagnostic column.
 
 If no draw model is used, do not export a fake `draw_prob`.
 
@@ -534,6 +677,7 @@ At minimum, produce:
   - `RD`
   - `sigma` (only for Glicko-2)
   - `last_active_period`
+  - `last_active_date`
 
 ### 9.2 Rating history storage (recommended)
 
@@ -548,7 +692,8 @@ At minimum, produce:
   - `match_id`, `date`, `season`, `stage`
   - `home_team_id`, `away_team_id`
   - `home_E`
-  - optional 1X2 probabilities if draw model enabled
+  - optional `home_E_scalar` if a draw model is enabled
+  - optional `home_win_prob`, `draw_prob`, `away_win_prob` if draw model enabled
 
 ---
 
@@ -568,6 +713,14 @@ Minimum:
 
 - **Brier score** on expected score: $(S_{home} - E)^2$ averaged.
 - If using 1X2 probabilities: multiclass log loss over {H,D,A}.
+- If using 1X2 probabilities: Ranked Probability Score (RPS).
+
+Student-t link evaluation protocol in v1:
+
+- Evaluate Student-t through the same rolling backtest path used by logistic Glicko-2.
+- If `draw_model = "ordered_logit"`, continue to fit the ordered-logit layer on `home_E_scalar` and report `multiclass_log_loss`, `rps`, and `n_1x2_predictions` in addition to Brier score.
+- Tune `student_t_nu` only through fixed ablation grids, not an internal optimizer.
+- Recommended comparison set: logistic Glicko-2 plus Student-t Glicko-2 with $\nu \in \{3,5,7,10,20,50\}$.
 
 ### 10.3 Sanity checks
 
@@ -602,7 +755,11 @@ def process_period(events_t, t):
 
   # 2) RD/phi growth for inactivity
   for entity in all_entities_tracked:
-    dt = t - entity.last_active_period
+    if inactivity_mode == "periods":
+      dt = t - entity.last_active_period
+    else:
+      days_since_last = days_between(period_start_date, entity.last_active_date)
+      dt = max(0, (days_since_last - inactivity_grace_days) / inactivity_unit_days)
     if dt > 0:
       if rating_system == glicko1:
         entity.RD = min(sqrt(entity.RD^2 + c^2 * dt), rd_max)
@@ -613,6 +770,7 @@ def process_period(events_t, t):
           entity.phi = sqrt(entity.phi^2 + dt * entity.sigma^2)
           entity.RD = s * entity.phi
           entity.last_active_period = t
+          entity.last_active_date = period_end_date
 
   # 3) Snapshot pre-period states (critical)
   snapshot = deep_copy(entity_state for all_entities_needed_in_period)
@@ -628,9 +786,10 @@ def process_period(events_t, t):
 
   apply_updates(updates)
 
-  # 6) Update last_active_period for participants
+  # 6) Update last_active_period / last_active_date for participants
   for entity in participants:
     entity.last_active_period = t
+    entity.last_active_date = entity_latest_match_date_in_period
 ```
 
 ### 11.3 Building per-entity “games” (team mode)
@@ -874,13 +1033,13 @@ Therefore, exporting a `draw_prob` without a draw model is misleading and must b
 
 If you want 1X2 probabilities, choose and document a draw model (Section 7.2). Recommended first choice:
 
-- **Empirical draw mapping** $\Pr(\text{draw}\mid |\Delta R|)$, fitted chronologically.
+- **Ordered logit calibration layer** on top of the existing scalar `home_E` predictor, fitted chronologically.
 
 Design constraints to justify in writing:
 
 - symmetry in teams (depends on closeness, not direction)
 - draw probability decreases as teams become very unequal
-- evaluation uses multiclass log loss and calibration, not just accuracy
+- evaluation uses multiclass log loss, RPS, and calibration, not just accuracy
 
 Default recommendation:
 
@@ -1021,7 +1180,7 @@ with $\alpha\approx0.075$ and $\epsilon=0.01$. This is simpler but less principl
 
 The dataset contains decimal betting odds from up to 10 bookmakers. Three providers (Bet365, William Hill, VC Bet) have **100% coverage** across all 3,040 matches. Bookmaker odds represent **market-implied probabilities** produced by sophisticated models, large data teams, and market forces. They are the strongest available benchmark for any predictive model.
 
-The baseline spec (Section 7.2) notes that a draw model is needed for 1X2 probabilities but does not specify a training signal. Market odds provide exactly that signal.
+The baseline spec (Section 7.2) notes that a draw model is needed for 1X2 probabilities. Market odds provide a strong external benchmark for that 1X2 layer, and they can also be used as an optional supervised target for the empirical gap draw model.
 
 ### 16.2 Converting odds to implied probabilities
 
@@ -1066,9 +1225,15 @@ Report side-by-side:
 
 This answers the question: "How close does Glicko get to the information-rich betting market?"
 
-### 16.5 Usage B: Market-calibrated draw model
+### 16.5 Usage B: Market benchmark for draw-model evaluation
 
-The baseline's empirical draw mapping (Section 7.2, option 1) requires fitting $\Pr(\text{draw}\mid |\Delta R|)$ from data. Market odds provide a **supervised signal** for this fit.
+If you enable a draw model, market odds provide a strong external benchmark for the full 1X2 distribution. In particular, compare your model's `home_win_prob`, `draw_prob`, and `away_win_prob` against the consensus market probabilities on the same matches.
+
+This is especially valuable for the ordered-logit draw model from Section 7.2 because the market gives a high-quality reference for whether the fitted draw channel is directionally sensible, without making market prices part of the primary training signal.
+
+### 16.6 Usage C: Market-calibrated empirical gap draw model
+
+The empirical draw mapping in Section 7.2, option 2, can optionally use market odds as a supervised target. Market odds provide a **supervised signal** for this fit.
 
 Procedure (chronological, no leakage):
 
@@ -1085,7 +1250,7 @@ This Gaussian-shaped function satisfies the required constraints: symmetric in t
 
 3. Fit $\beta_0, \beta_1$ by minimizing squared error against $\bar{p}_D$ on a rolling training window, or by maximum likelihood against actual draw outcomes.
 
-### 16.6 Usage C: Glicko--market ensemble (optional, advanced)
+### 16.7 Usage D: Glicko--market ensemble (optional, advanced)
 
 Blend Glicko's $E$ with market $E^{\text{market}}$ via a mixing weight $\alpha_{\text{mix}}$:
 
@@ -1095,17 +1260,17 @@ $$
 
 Tune $\alpha_{\text{mix}} \in [0,1]$ on validation Brier score. This tests whether Glicko captures any signal **beyond** what the market already prices in.
 
-### 16.7 Configuration
+### 16.8 Configuration
 
 | Parameter | Default | Notes |
 |---|---|---|
 | `market_benchmark_enabled` | `true` | Always compute for comparison |
 | `market_bookmakers` | `["B365", "WH", "VC"]` | Providers with 100% coverage |
-| `market_draw_model_enabled` | `false` | Enable market-calibrated draw model |
+| `draw_model` | `"none"` | `"ordered_logit"` recommended; `"market_gap"` allowed as an alternative |
 | `market_ensemble_enabled` | `false` | Enable blended predictions |
 | `market_ensemble_alpha` | 0.5 | Mixing weight; tune on validation |
 
-### 16.8 Predictions storage (updated)
+### 16.9 Predictions storage (updated)
 
 Extend `predictions.csv` with:
 
@@ -1290,52 +1455,59 @@ $\beta_{\text{tac}}$ is a small scalar tuned on validation (recommended search r
 
 ### 20.1 Motivation
 
-Not all wins are equally informative. A team that wins 1--0 with 30% possession and 2 shots on target against 15 shots likely "got lucky." A team that wins 1--0 with 70% possession and 12 shots dominated but was clinical. The baseline treats both identically.
+Not all wins are equally informative. A team that wins 1--0 with 30% possession likely "got lucky." A team that wins 1--0 with 70% possession likely dominated but was clinical. The baseline treats both identically.
 
-The dataset provides match statistics (`shoton`, `shotoff`, `possession_home`, `possession_away`, `cross`, `corner`) that can quantify how **dominant** a team was, independent of the scoreline. This dominance signal can weight the **confidence** the rating system places in a result.
+This project uses only the per-team possession columns (`possession_home`, `possession_away`) to quantify how **dominant** a team was, independent of the scoreline. This dominance signal weights the **confidence** the rating system places in a result.
 
 ### 20.2 Dominance index
 
-Define a per-team **dominance index** $D$ for the home side:
+Define a possession-only **dominance index** $D$ for the home side:
 
 $$
-D_{\text{home}} = w_1\,\frac{\text{possession\_home}}{100} + w_2\,\frac{\text{shoton\_diff}}{\text{shoton\_total} + \epsilon} + w_3\,\frac{\text{corner\_diff}}{\text{corner\_total} + \epsilon}
+D_{\text{home}} = w_1\,(\text{poss\_share}_{\text{home}} - 0.5)
 $$
 
 where:
 
-- $\text{shoton\_diff} = \text{shoton\_home} - \text{shoton\_away}$ (requires splitting the match-level statistic; see Section 20.3)
-- $\text{corner\_diff}, \text{corner\_total}$ similarly
-- $w_1, w_2, w_3$ are mixing weights summing to 1
-- $\epsilon = 1$ to avoid division by zero
+- $\text{poss\_share}_{\text{home}} = \frac{\text{possession\_home}}{\text{possession\_home} + \text{possession\_away}}$ when both columns exist and sum to $>0$
+- If only `possession_home` exists, interpret it as a percentage and use $\text{poss\_share}_{\text{home}} = \text{possession\_home}/100$
+- $w_1$ controls the strength of the dominance signal
 
-$D_{\text{home}} \in (-1, 1)$ approximately; positive means home dominated.
+$D_{\text{home}} \in (-0.5w_1, 0.5w_1)$; positive means home dominated.
 
-### 20.3 Splitting match-level statistics
+### 20.3 Data requirements
 
-**Important data note:** The `shoton`, `shotoff`, `cross`, `corner` columns in this dataset appear to be **match-level totals** (i.e., combined for both teams or for one side — this must be verified during implementation). If they are combined totals, they can still be used with possession as a proxy split:
-
-$$
-\text{shoton\_home} \approx \text{shoton} \times \frac{\text{possession\_home}}{100}, \quad \text{shoton\_away} \approx \text{shoton} \times \frac{\text{possession\_away}}{100}
-$$
-
-If the columns turn out to be home-only totals (verify by correlation with goals), use them directly and compute differences against averages.
+If the required possession columns are missing or invalid for a **non-draw** match, set $\omega = 1.0$ (normal-win baseline) for that match.
 
 ### 20.4 Result-confidence weight
 
 Compute a **result-confidence weight** $\omega \in [\omega_{\min}, \omega_{\max}]$:
 
 $$
-\omega = 1 + \kappa \cdot \text{sign}(\tilde{S}_{\text{home}} - 0.5) \cdot D_{\text{home}}
+\omega =
+\begin{cases}
+1.0, & \tilde{S}_{\text{home}} = 0.5 \\\\
+1.0, & p_{\text{lucky}} \le p_{\text{win}} \le 1 - p_{\text{lucky}} \\\\
+\max(0.1,\; 1.0 + \kappa \cdot \text{sign}(\tilde{S}_{\text{home}} - 0.5) \cdot D_{\text{home}}), & p_{\text{win}} < p_{\text{lucky}} \\\\
+\max(0.1,\; 1.0 + \kappa \cdot \text{sign}(\tilde{S}_{\text{home}} - 0.5) \cdot D_{\text{home}}), & p_{\text{win}} > 1 - p_{\text{lucky}}
+\end{cases}
 $$
+
+where:
+
+- $p_{\text{win}}$ is the **winner's possession share**:
+  - if home won: $p_{\text{win}} = \text{poss\_share}_{\text{home}}$
+  - if away won: $p_{\text{win}} = 1 - \text{poss\_share}_{\text{home}}$
+- $p_{\text{lucky}} \in (0, 0.5)$ is a threshold (default 0.43) defining what counts as "very low possession"
 
 Interpretation:
 
-- If a team won **and** dominated ($\tilde{S}>0.5$, $D>0$): $\omega > 1$ (upweight the result — it's more reliable).
-- If a team won **but** was dominated ($\tilde{S}>0.5$, $D<0$): $\omega < 1$ (downweight — likely lucky).
-- Draws are not modulated (sign = 0).
+- Draws use $\omega = 1.0$ (neutral).
+- Wins with near-even possession (e.g., 48–52) use $\omega = 1.0$ (normal win).
+- Wins where the winner had very low possession ($p_{\text{win}} < p_{\text{lucky}}$) can yield $\omega < 1$ (lucky win).
+- Wins where the winner had very high possession ($p_{\text{win}} > 1 - p_{\text{lucky}}$) yield $\omega > 1$ (convincing win).
 
-Clamp: $\omega \in [0.5, 1.5]$ to prevent extreme weights.
+Clamp: $\omega \ge 0.1$ to prevent non-positive weights.
 
 $\kappa > 0$ controls sensitivity. Default: $\kappa = 0.3$.
 
@@ -1355,12 +1527,13 @@ If Extension 4 (position weights) is also active in player mode, the total weigh
 | `dominance_weighting_enabled` | `false` | Toggle |
 | `dominance_kappa` | 0.3 | Sensitivity; tune on validation |
 | `dominance_w1` | 0.5 | Possession weight |
-| `dominance_w2` | 0.35 | Shots-on-target weight |
-| `dominance_w3` | 0.15 | Corner weight |
+| `dominance_w2` | 0.35 | Unused (reserved for future multi-factor D) |
+| `dominance_w3` | 0.15 | Unused (reserved for future multi-factor D) |
+| `dominance_lucky_possession_threshold` | 0.43 | Winner-possession threshold for “lucky win” gating (must be in (0, 0.5)) |
 
 ### 20.7 Caution
 
-This extension **uses post-match data** (possession, shots) to adjust rating updates. This means ratings depend on in-match statistics, not just outcomes. This is a philosophical departure from pure Glicko (which uses only outcomes). Document this choice explicitly. At prediction time, $\omega$ is not available (future match hasn't happened), so predictions use $\omega=1$. The weighting affects only how much the system **learns** from each result.
+This extension **uses post-match data** (possession) to adjust rating updates. This means ratings depend on in-match statistics, not just outcomes. This is a philosophical departure from pure Glicko (which uses only outcomes). Document this choice explicitly. At prediction time, $\omega$ is not available (future match hasn't happened), so predictions use $\omega=1$. The weighting affects only how much the system **learns** from each result.
 
 ---
 
@@ -1409,6 +1582,67 @@ If both FIFA priors and age volatility are active, apply both: FIFA sets $R_{\te
 
 ---
 
+## 21A) Extension 8: Momentum / form factor (prediction-time only)
+
+### 21A.1 Motivation
+
+Baseline Glicko is (approximately) Markovian in $(R, RD, \sigma)$: once you know the current state, the model treats the sequence ordering of past results as irrelevant. In football, short-term streaks ("form") may carry predictive signal beyond the long-run skill estimate.
+
+This extension adds a short-term latent component $f_i$ per team that mean-reverts to 0 and is updated online from *past* match residuals only (no future leakage). Importantly, $f_i$ affects **predictions only** and does not change stored ratings.
+
+### 21A.2 Standardized residual
+
+For a match at time $t$ (home vs away), compute the baseline expected score (without form):
+
+$$
+E^{\text{base}}_t = \texttt{predict\_home\_E}(\text{home }R + H,\; \text{away }R,\; \ldots)
+$$
+
+Define the standardized residual (variance-stabilized, clipped):
+
+$$
+r_t^* = \text{clip}\!\left(\frac{S_t - E^{\text{base}}_t}{\sqrt{E^{\text{base}}_t(1 - E^{\text{base}}_t)}},\; -c,\; c\right)
+$$
+
+where $S_t \in \{0, 0.5, 1\}$ is the realized home score, $c>0$ is a clipping threshold (e.g. $c=5$), and $E^{\text{base}}_t$ is clamped away from $\{0,1\}$ numerically.
+
+### 21A.3 AR(1) / EWMA update for form
+
+Update form as a mean-reverting AR(1) (equivalently EWMA on residuals):
+
+$$
+f_{\text{home}} \leftarrow \rho f_{\text{home}} + (1-\rho) r_t^*
+$$
+$$
+f_{\text{away}} \leftarrow \rho f_{\text{away}} - (1-\rho) r_t^*
+$$
+
+with $\rho \in [0,1)$ controlling the memory length (typical grid: $[0.7, 0.95]$). Initialize $f_i=0$ for unseen teams.
+
+### 21A.4 Prediction-time incorporation
+
+At prediction time, convert form into rating points and apply as a **relative** rating shift:
+
+$$
+\Delta R_{\text{form}} = \beta_F\,(f_{\text{home}} - f_{\text{away}})
+$$
+
+Then predict using:
+
+$$
+E_t = \texttt{predict\_home\_E}(\text{home }R + H + \Delta R_{\text{form}},\; \text{away }R,\; \ldots)
+$$
+
+Design constraint: stored $(R, RD, \sigma)$ remain neutral-venue and are updated by baseline Glicko; form does not enter the update equations.
+
+### 21A.5 Implementation notes (this repository)
+
+- The form state is tracked in a separate map, not inside `EntityState`.
+- Form is updated online in strict chronological order (within a rating period, match order is `(date, match_id)`).
+- To avoid self-referential feedback, $r_t^*$ is computed from $E^{\text{base}}_t$ (excluding form), even when the final predicted $E_t$ includes form.
+- Optional season reset: clear all $f_i$ at season boundaries to avoid carrying "form" across long breaks.
+- Diagnostics: export `home_E_base`, `form_home`, `form_away`, `form_delta_R` when enabled.
+
 ## 22) V2 configuration summary
 
 All V2 parameters in one place, extending Section 4.
@@ -1419,9 +1653,18 @@ All V2 parameters in one place, extending Section 4.
 |---|---|---|
 | `mov_enabled` | bool | `false` |
 | `mov_lambda` | float | 0.7 |
+| `form_enabled` | bool | `false` |
+| `form_rho` | float | 0.85 |
+| `form_beta_R` | float | 50.0 |
+| `form_residual_clip` | float | 5.0 |
+| `form_reset_on_season` | bool | `true` |
+| `draw_model` | str | `"none"` |
+| `ordered_logit_min_matches` | int | 200 |
+| `ordered_logit_refit_mode` | str | `"expanding"` |
+| `ordered_logit_window_periods` | int or null | `null` |
+| `ordered_logit_l2` | float | `1e-3` |
 | `market_benchmark_enabled` | bool | `true` |
 | `market_bookmakers` | list | `["B365", "WH", "VC"]` |
-| `market_draw_model_enabled` | bool | `false` |
 | `market_ensemble_enabled` | bool | `false` |
 | `market_ensemble_alpha` | float | 0.5 |
 | `fifa_prior_enabled` | bool | `false` |
@@ -1448,7 +1691,7 @@ For a first V2 system on Premier League data, enable incrementally:
 1. **Start with V1 baseline** (team mode, Glicko-2, per_match, $H=60$, $\tau=0.5$).
 2. **Add market benchmark** (`market_benchmark_enabled = true`) — zero cost, immediate evaluation value.
 3. **Add margin-of-victory** (`mov_enabled = true`, $\lambda = 0.7$) — highest expected improvement.
-4. **Add market-calibrated draw model** (`market_draw_model_enabled = true`) — if 1X2 probabilities are needed.
+4. **Add ordered-logit draw model** (`draw_model = "ordered_logit"`) — if 1X2 probabilities are needed.
 5. **Add remaining extensions** one at a time, measuring Brier score lift at each step.
 
 ---
@@ -1463,6 +1706,7 @@ In addition to the V1 metrics (Section 10.2), V2 requires:
 |---|---|---|
 | Brier score (expected score) | $(S - E)^2$ averaged | Always |
 | Multiclass log loss | $-\sum_k y_k \ln p_k$ over {H,D,A} | If 1X2 model enabled |
+| Ranked Probability Score (RPS) | Ordered three-outcome probability quality | If 1X2 model enabled |
 | Brier skill score (BSS) | $1 - \text{BS}_{\text{model}} / \text{BS}_{\text{reference}}$ | Compare against market benchmark |
 | Calibration plot | Binned predicted $E$ vs. empirical $\bar{S}$ | Always |
 | Market delta | $\text{BS}_{\text{glicko}} - \text{BS}_{\text{market}}$ | Always (measures gap to market) |
@@ -1490,6 +1734,7 @@ At prediction time for a new match, the available information is:
 | Ext 5 (Tactical) | Yes (tactical profile known) | Covariate adjustment to $E$ |
 | Ext 6 (Dominance) | No (stats not yet known) | Only affects the update, not prediction |
 | Ext 7 (Age volatility) | Yes (age known) | Reflected in current $\sigma / RD$ |
+| Ext 8 (Form / momentum) | Yes (derived from past residuals) | Prediction-time rating shift: $\Delta R_{\text{form}}=\beta_F(f_h-f_a)$ |
 
 ---
 
@@ -1498,10 +1743,11 @@ At prediction time for a new match, the available information is:
 Extend `predictions.csv` from Section 9.3 with:
 
 - `home_E` (Glicko prediction, possibly with home advantage and tactical covariate)
+- `home_E_scalar` (pre-draw scalar predictor, if draw model enabled)
+- `home_E_base`, `form_home`, `form_away`, `form_delta_R` (if form enabled; diagnostics)
 - `market_home_prob`, `market_draw_prob`, `market_away_prob` (if market benchmark enabled)
 - `market_home_E` (market-implied expected score)
-- `draw_prob_model` (if market-calibrated draw model enabled)
-- `home_win_prob`, `away_win_prob` (if draw model enabled)
+- `home_win_prob`, `draw_prob`, `away_win_prob` (if draw model enabled)
 - `blend_home_E` (if ensemble enabled)
 - `mov_S_home` (the $\tilde{S}$ used for update, for diagnostics)
 - `dominance_omega` (the result-confidence weight used, for diagnostics)
@@ -1514,6 +1760,9 @@ Extends the V1 checklist (Section 13):
 
 - [ ] Implement betting odds parser: normalize odds to probabilities, compute consensus.
 - [ ] Add market expected score to evaluation pipeline (always-on benchmark).
+- [ ] Implement ordered-logit draw model with chronological refits and frozen within-period parameters.
+- [ ] Export `home_E_scalar`, `home_win_prob`, `draw_prob`, `away_win_prob` when draw model enabled.
+- [ ] Add multiclass log loss and RPS for 1X2 evaluation.
 - [ ] Implement MOV sigmoid mapping; verify $\lambda\to\infty$ recovers V1 behavior.
 - [ ] Implement FIFA attribute lookup with date filtering (no future leakage).
 - [ ] Implement position classifier from X/Y coordinates.

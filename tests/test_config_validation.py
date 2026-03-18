@@ -31,3 +31,28 @@ def test_ordered_logit_rolling_requires_window_periods():
 def test_draw_model_must_be_known_value():
     with pytest.raises(ValueError, match="draw_model must be one of"):
         GlickoConfig(draw_model="unknown")  # type: ignore[arg-type]
+
+
+def test_link_function_must_be_known_value():
+    with pytest.raises(ValueError, match="link_function must be one of"):
+        GlickoConfig(link_function="unknown")  # type: ignore[arg-type]
+
+
+def test_student_t_requires_nu_greater_than_two():
+    with pytest.raises(ValueError, match="student_t_nu must be > 2.0"):
+        GlickoConfig(link_function="student_t", student_t_nu=2.0)
+
+
+def test_student_t_link_requires_glicko2():
+    with pytest.raises(ValueError, match="supported only with rating_system='glicko2'"):
+        GlickoConfig(rating_system="glicko1", c=10.0, link_function="student_t")
+
+
+def test_inactivity_mode_must_be_known_value():
+    with pytest.raises(ValueError, match="inactivity_mode"):
+        GlickoConfig(inactivity_mode="unknown")  # type: ignore[arg-type]
+
+
+def test_inactivity_unit_days_must_be_positive():
+    with pytest.raises(ValueError, match="inactivity_unit_days"):
+        GlickoConfig(inactivity_unit_days=0.0)

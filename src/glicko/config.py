@@ -8,8 +8,10 @@ RatingSystem = Literal["glicko1", "glicko2"]
 RatingMode = Literal["team", "player", "hybrid"]
 PeriodMode = Literal["per_match", "per_stage", "weekly"]
 VolatilityFailPolicy = Literal["raise", "keep_sigma"]
+InactivityMode = Literal["periods", "days_break_aware"]
 DrawModel = Literal["none", "ordered_logit", "empirical_gap", "market_gap", "davidson"]
 OrderedLogitRefitMode = Literal["expanding", "rolling"]
+LinkFunction = Literal["logistic", "student_t"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +42,9 @@ class GlickoConfig:
     # --- Glicko-1 ---
     # q is computed as ln(10)/400 and exposed as a property.
     c: float | None = None # float | None mean c can be left unset (None) if using Glicko-2, but must be set for Glicko-1. Validation will enforce this.
+    inactivity_mode: InactivityMode = "days_break_aware"
+    inactivity_grace_days: float = 7.0
+    inactivity_unit_days: float = 7.0
 
     # --- Glicko-2 ---
     scale: float = 173.7178
@@ -48,6 +53,8 @@ class GlickoConfig:
     epsilon: float = 1e-6
     max_iter: int = 100
     volatility_fail_policy: VolatilityFailPolicy = "keep_sigma"
+    link_function: LinkFunction = "logistic"
+    student_t_nu: float = 7.0
 
     # --- V2 toggles (extensions) ---
     mov_enabled: bool = False
@@ -122,6 +129,17 @@ class GlickoConfig:
         if self.period_mode not in ("per_match", "per_stage", "weekly"):
             raise ValueError(f"period_mode must be 'per_match'|'per_stage'|'weekly', got {self.period_mode!r}")
 
+        if self.inactivity_mode not in ("periods", "days_break_aware"):
+            raise ValueError(
+                "inactivity_mode must be 'periods'|'days_break_aware', "
+                f"got {self.inactivity_mode!r}"
+            )
+        if self.link_function not in ("logistic", "student_t"):
+            raise ValueError(
+                "link_function must be one of 'logistic'|'student_t', "
+                f"got {self.link_function!r}"
+            )
+
         for name, val in (
             ("initial_R", self.initial_R),
             ("initial_RD", self.initial_RD),
@@ -129,6 +147,9 @@ class GlickoConfig:
             ("home_advantage_R", self.home_advantage_R),
             ("team_home_advantage_alpha", self.team_home_advantage_alpha),
             ("team_home_advantage_k_R", self.team_home_advantage_k_R),
+            ("inactivity_grace_days", self.inactivity_grace_days),
+            ("inactivity_unit_days", self.inactivity_unit_days),
+            ("student_t_nu", self.student_t_nu),
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
@@ -148,6 +169,12 @@ class GlickoConfig:
             raise ValueError(f"initial_RD must be > 0, got {self.initial_RD}")
         if self.rd_max <= 0:
             raise ValueError(f"rd_max must be > 0, got {self.rd_max}")
+        if self.inactivity_grace_days < 0:
+            raise ValueError(f"inactivity_grace_days must be >= 0, got {self.inactivity_grace_days}")
+        if self.inactivity_unit_days <= 0:
+            raise ValueError(f"inactivity_unit_days must be > 0, got {self.inactivity_unit_days}")
+        if self.student_t_nu <= 2.0:
+            raise ValueError(f"student_t_nu must be > 2.0, got {self.student_t_nu!r}")
         if self.initial_RD > self.rd_max:
             raise ValueError(
                 f"initial_RD must be <= rd_max (cap), got initial_RD={self.initial_RD}, rd_max={self.rd_max}"
@@ -170,6 +197,8 @@ class GlickoConfig:
                 raise ValueError("Glicko-1 requires c (RD inflation constant) to be set")
             if not math.isfinite(self.c) or self.c <= 0:
                 raise ValueError(f"c must be finite and > 0 for Glicko-1, got {self.c!r}")
+            if self.link_function != "logistic":
+                raise ValueError("link_function='student_t' is supported only with rating_system='glicko2'")
 
         # Glicko-2 requirements
         if self.rating_system == "glicko2":

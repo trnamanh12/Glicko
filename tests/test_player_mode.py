@@ -220,3 +220,17 @@ class TestPlayerModeBacktest:
         res = run_backtest(df, cfg, return_predictions=True)
         assert "brier" in res
         assert res["n_predictions"] == 2
+
+    def test_player_mode_student_t_glicko2(self):
+        """Player mode works with the Student-t Glicko-2 link."""
+        df = _player_matches_df()
+        cfg = GlickoConfig(
+            rating_system="glicko2",
+            rating_mode="player",
+            position_weights_enabled=False,
+            link_function="student_t",
+            student_t_nu=7.0,
+        )
+        res = run_backtest(df, cfg, return_predictions=True)
+        assert "brier" in res
+        assert res["n_predictions"] == 2
