@@ -48,6 +48,16 @@ class TeamHomeAdvantageTracker:
             raise ValueError(f"TeamHomeAdvantageTracker only supports team keys, got {key!r}")
         return int(self._home_matches.get(key, 0))
 
+    def snapshot(self) -> "TeamHomeAdvantageTracker":
+        """Return a frozen copy for within-period prediction use."""
+        return TeamHomeAdvantageTracker(
+            baseline_R=float(self.baseline_R),
+            alpha=float(self.alpha),
+            k_R=float(self.k_R),
+            _state=dict(self._state),
+            _home_matches=dict(self._home_matches),
+        )
+
     def update_from_home_result(self, home_key: EntityKey, *, S: float, E: float) -> float:
         """Update the home team's venue effect from a single home result."""
         current = self.get(home_key)

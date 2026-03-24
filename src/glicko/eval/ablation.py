@@ -15,83 +15,82 @@ from glicko.config import GlickoConfig
 from glicko.eval.backtest import run_backtest
 
 
+def _ablation_row(name: str, res: dict[str, Any], cfg: GlickoConfig, *, base_brier: float) -> dict[str, Any]:
+    return {
+        "name": name,
+        "brier": float(res["brier"]),
+        "brier_scalar": float(res.get("brier_scalar", res["brier"])),
+        "delta_vs_baseline": float(res["brier"]) - float(base_brier),
+        "n_predictions": int(res["n_predictions"]),
+        "n_1x2_predictions": int(res.get("n_1x2_predictions", 0)),
+        "multiclass_log_loss": float(res.get("multiclass_log_loss", float("nan"))),
+        "rps": float(res.get("rps", float("nan"))),
+        "market_brier": float(res.get("market_brier", float("nan"))),
+        "market_delta": float(res.get("market_delta", float("nan"))),
+        "bss_vs_market": float(res.get("bss_vs_market", float("nan"))),
+        "market_n_predictions": int(res.get("market_n_predictions", 0)),
+        "market_n_1x2_predictions": int(res.get("market_n_1x2_predictions", 0)),
+        "market_multiclass_log_loss": float(res.get("market_multiclass_log_loss", float("nan"))),
+        "market_rps": float(res.get("market_rps", float("nan"))),
+        "config": asdict(cfg),
+    }
+
+
 def run_ablation(
-	matches_df: pd.DataFrame,
-	base_config: GlickoConfig,
-	configs: dict[str, GlickoConfig],
-	*,
-	include_baseline: bool = True,
-	team_attributes_csv: str | None = None,
-	player_csv: str | None = None,
-	player_attributes_csv: str | None = None,
+    matches_df: pd.DataFrame,
+    base_config: GlickoConfig,
+    configs: dict[str, GlickoConfig],
+    *,
+    include_baseline: bool = True,
+    team_attributes_csv: str | None = None,
+    player_csv: str | None = None,
+    player_attributes_csv: str | None = None,
 ) -> pd.DataFrame:
-	"""Run an ablation suite.
+    """Run an ablation suite.
 
-	Args:
-		matches_df: canonical matches dataframe
-		base_config: baseline config used as delta reference
-		configs: mapping name -> config for each variant
-		include_baseline: include a 'baseline' row for base_config
-		team_attributes_csv: path to Team_Attributes.csv (forwarded to backtest)
-		player_csv: path to Player.csv (forwarded to backtest)
-		player_attributes_csv: path to Player_Attributes.csv (forwarded to backtest)
+    Args:
+        matches_df: canonical matches dataframe
+        base_config: baseline config used as delta reference
+        configs: mapping name -> config for each variant
+        include_baseline: include a 'baseline' row for base_config
+        team_attributes_csv: path to Team_Attributes.csv (forwarded to backtest)
+        player_csv: path to Player.csv (forwarded to backtest)
+        player_attributes_csv: path to Player_Attributes.csv (forwarded to backtest)
 
-	Returns:
-		DataFrame with columns:
-			name, brier, delta_vs_baseline, n_predictions, config
-	"""
-	backtest_kwargs: dict[str, Any] = {}
-	if team_attributes_csv is not None:
-		backtest_kwargs["team_attributes_csv"] = team_attributes_csv
-	if player_csv is not None:
-		backtest_kwargs["player_csv"] = player_csv
-	if player_attributes_csv is not None:
-		backtest_kwargs["player_attributes_csv"] = player_attributes_csv
+    Returns:
+        DataFrame with columns including:
+            name, brier, brier_scalar, delta_vs_baseline, n_predictions, config
+    """
+    backtest_kwargs: dict[str, Any] = {}
+    if team_attributes_csv is not None:
+        backtest_kwargs["team_attributes_csv"] = team_attributes_csv
+    if player_csv is not None:
+        backtest_kwargs["player_csv"] = player_csv
+    if player_attributes_csv is not None:
+        backtest_kwargs["player_attributes_csv"] = player_attributes_csv
 
-	rows: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
 
-	base_res = run_backtest(matches_df, base_config, **backtest_kwargs)
-	base_brier = float(base_res["brier"])
-	base_n = int(base_res["n_predictions"])
+    base_res = run_backtest(matches_df, base_config, **backtest_kwargs)
+    base_brier = float(base_res["brier"])
 
-	if include_baseline:
-		rows.append(
-			{
-				"name": "baseline",
-				"brier": base_brier,
-				"delta_vs_baseline": 0.0,
-				"n_predictions": base_n,
-				"n_1x2_predictions": int(base_res.get("n_1x2_predictions", 0)),
-				"multiclass_log_loss": float(base_res.get("multiclass_log_loss", float("nan"))),
-				"rps": float(base_res.get("rps", float("nan"))),
-				"config": asdict(base_config),
-			}
-		)
+    if include_baseline:
+        rows.append(_ablation_row("baseline", base_res, base_config, base_brier=base_brier))
+        rows[-1]["delta_vs_baseline"] = 0.0
 
-	# Deterministic iteration order.
-	for name in sorted(configs.keys()):
-		cfg = configs[name]
-		res = run_backtest(matches_df, cfg, **backtest_kwargs)
-		rows.append(
-			{
-				"name": name,
-				"brier": float(res["brier"]),
-				"delta_vs_baseline": float(res["brier"]) - base_brier,
-				"n_predictions": int(res["n_predictions"]),
-				"n_1x2_predictions": int(res.get("n_1x2_predictions", 0)),
-				"multiclass_log_loss": float(res.get("multiclass_log_loss", float("nan"))),
-				"rps": float(res.get("rps", float("nan"))),
-				"config": asdict(cfg),
-			}
-		)
+    # Deterministic iteration order.
+    for name in sorted(configs.keys()):
+        cfg = configs[name]
+        res = run_backtest(matches_df, cfg, **backtest_kwargs)
+        rows.append(_ablation_row(name, res, cfg, base_brier=base_brier))
 
-	out = pd.DataFrame(rows)
-	# Sort by performance by default (lower is better), keeping baseline at top if present.
-	if include_baseline and len(out) > 0:
-		baseline = out.loc[out["name"] == "baseline"]
-		rest = out.loc[out["name"] != "baseline"].sort_values(["brier", "name"], kind="mergesort")
-		out = pd.concat([baseline, rest], ignore_index=True)
-	else:
-		out = out.sort_values(["brier", "name"], kind="mergesort").reset_index(drop=True)
+    out = pd.DataFrame(rows)
+    # Sort by performance by default (lower is better), keeping baseline at top if present.
+    if include_baseline and len(out) > 0:
+        baseline = out.loc[out["name"] == "baseline"]
+        rest = out.loc[out["name"] != "baseline"].sort_values(["brier", "name"], kind="mergesort")
+        out = pd.concat([baseline, rest], ignore_index=True)
+    else:
+        out = out.sort_values(["brier", "name"], kind="mergesort").reset_index(drop=True)
 
-	return out
+    return out

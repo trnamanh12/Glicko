@@ -65,6 +65,7 @@ def test_write_ratings_history_parquet_roundtrip(tmp_path):
     rows = [
         {
             "period_index": 0,
+            "date_end": "2020-01-01",
             "entity_type": "team",
             "entity_id": 1,
             "R": 1500.0,
@@ -73,6 +74,7 @@ def test_write_ratings_history_parquet_roundtrip(tmp_path):
         },
         {
             "period_index": 1,
+            "date_end": "2020-01-08",
             "entity_type": "team",
             "entity_id": 1,
             "R": 1510.0,
@@ -85,5 +87,5 @@ def test_write_ratings_history_parquet_roundtrip(tmp_path):
     write_ratings_history(rows, str(out_path))
 
     df = pd.read_parquet(out_path)
-    assert set(["period_index", "entity_type", "entity_id", "R", "RD", "sigma"]).issubset(df.columns)
+    assert set(["period_index", "date_end", "entity_type", "entity_id", "R", "RD", "sigma"]).issubset(df.columns)
     assert len(df) == 2

@@ -82,15 +82,16 @@ def test_run_backtest_with_shocks_and_history():
     # Verify historical_ratings dataframe
     hist_df = res["historical_ratings"]
     assert hist_df is not None
-    assert len(hist_df.columns) == 6
-    assert list(hist_df.columns) == ["season", "stage", "team_id", "R", "RD", "sigma"]
+    assert len(hist_df.columns) == 7
+    assert list(hist_df.columns) == ["period_index", "date_end", "entity_type", "entity_id", "R", "RD", "sigma"]
     
     # 3 periods, 2 teams -> 6 rows
     assert len(hist_df) == 6
 
     # Verify that mid-season shock was applied to Match 2
     match2_pred = preds.iloc[1]
-    match1_post = hist_df[(hist_df["stage"] == 1) & (hist_df["team_id"] == 1)].iloc[0]
+    first_period = int(preds.iloc[0]["period_index"])
+    match1_post = hist_df[(hist_df["period_index"] == first_period) & (hist_df["entity_type"] == "team") & (hist_df["entity_id"] == 1)].iloc[0]
     
     # Because decay is 0.9, and home won so R > 1500, R should shrink towards 1500.
     # Actually wait: inactivity inflation could also increase RD.

@@ -69,6 +69,14 @@ class FormTracker:
     def set(self, key: EntityKey, value: float) -> None:
         self._state[key] = float(value)
 
+    def snapshot(self) -> "FormTracker":
+        """Return a frozen copy for within-period prediction use."""
+        return FormTracker(
+            rho=float(self.rho),
+            residual_clip=float(self.residual_clip),
+            _state=dict(self._state),
+        )
+
     def update_from_home_residual(self, home_key: EntityKey, away_key: EntityKey, r_star_home: float) -> None:
         """Update home/away form from the home-side standardized residual.
 

@@ -39,7 +39,7 @@ def odds_to_probs(odds_H: float, odds_D: float, odds_A: float) -> tuple[float, f
 	for name, val in (('H', H), ('D', D), ('A', A)):
 		if not (math.isfinite(val) and val > 0.0):
 			raise ValueError(f"odds_{name} must be finite and > 0, got {val!r}")
-	impH = 1.0 / H
+	impH = 1.0 / H # Implied probability before normalization.
 	impD = 1.0 / D
 	impA = 1.0 / A
 	s = impH + impD + impA

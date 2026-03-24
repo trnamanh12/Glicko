@@ -37,7 +37,7 @@ class GlickoConfig:
     home_advantage_R: float = 0.0
     team_home_advantage_enabled: bool = False
     team_home_advantage_alpha: float = 0.15
-    team_home_advantage_k_R: float = 50.0
+    team_home_advantage_k_R: float = 35.0
 
     # --- Glicko-1 ---
     # q is computed as ln(10)/400 and exposed as a property.
@@ -53,7 +53,7 @@ class GlickoConfig:
     epsilon: float = 1e-6
     max_iter: int = 100
     volatility_fail_policy: VolatilityFailPolicy = "keep_sigma"
-    link_function: LinkFunction = "logistic"
+    link_function: LinkFunction = "logistic" # "logistic" or "student_t"
     student_t_nu: float = 7.0
 
     # --- V2 toggles (extensions) ---
@@ -72,10 +72,10 @@ class GlickoConfig:
     draw_model: DrawModel = "none"
     ordered_logit_min_matches: int = 200
     ordered_logit_refit_mode: OrderedLogitRefitMode = "expanding"
-    ordered_logit_window_periods: int | None = None
+    ordered_logit_window_periods: int | None = None # Only used if ordered_logit_refit_mode == "rolling"; ignored otherwise. Must be > ordered_logit_min_matches if provided.
     ordered_logit_l2: float = 1e-3
 
-    market_benchmark_enabled: bool = False
+    market_benchmark_enabled: bool = False 
     market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
 
     fifa_prior_enabled: bool = False
@@ -93,7 +93,7 @@ class GlickoConfig:
     sigma_age_adj: float = 0.02
     age_pivot: float = 24.0
 
-    tactical_covariate_enabled: bool = False
+    tactical_covariate_enabled: bool = False 
     tactical_beta: float = 0.0
 
     dominance_weighting_enabled: bool = False

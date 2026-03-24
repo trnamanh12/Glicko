@@ -34,7 +34,13 @@ from glicko.core.periodization import assign_period_index, compute_period_key
 from glicko.core.predict import predict_home_E
 from glicko.core.registry import EntityRegistry
 from glicko.data.loader import extract_lineup_ids
-from glicko.eval.metrics import brier_score_expected, multiclass_log_loss_1x2, ranked_probability_score
+from glicko.eval.metrics import (
+	brier_score_expected,
+	calibration_table,
+	multiclass_log_loss_1x2_losses,
+	outcome_calibration_table,
+	ranked_probability_score_losses_1x2,
+)
 from glicko.extensions.draw_model import OrderedLogitParams, fit_ordered_logit, outcome_to_ordinal, predict_ordered_logit_from_home_E
 from glicko.extensions.dominance import compute_dominance_weight
 from glicko.extensions.form import FormTracker, standardized_residual
@@ -43,7 +49,7 @@ from glicko.extensions.mov import mov_S_tilde
 from glicko.extensions.positions import compute_position_weights
 from glicko.extensions.team_home_advantage import TeamHomeAdvantageTracker
 from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
-from glicko.io.storage import write_current_ratings, write_predictions
+from glicko.io.storage import write_current_ratings, write_predictions, write_ratings_history
 from glicko.types import EntityKey, EntityState, Game
 
 logger = logging.getLogger(__name__)
@@ -299,7 +305,7 @@ def run_backtest(
 	tactical_lookup: TacticalLookup | None = None
 	if config.tactical_covariate_enabled:
 		if team_attributes_csv is not None:
-			tactical_lookup = TacticalLookup(team_attributes_csv) # 
+			tactical_lookup = TacticalLookup(team_attributes_csv)
 		else:
 			logger.warning(
 				"tactical_covariate_enabled=True but no team_attributes_csv provided; "
@@ -308,7 +314,7 @@ def run_backtest(
 
 	# FIFA priors and age volatility lookups for player mode.
 	fifa_lookup = None
-	age_lookup = None 
+	age_lookup = None
 	if is_player_mode:
 		if config.fifa_prior_enabled and player_attributes_csv is not None:
 			from glicko.extensions.fifa import PlayerAttributesLookup
@@ -356,13 +362,14 @@ def run_backtest(
 					logger.warning("Ordered-logit fit failed at period %s; using scalar home_E fallback: %s", t, exc)
 					draw_model_params = None
 
-		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort") # rows for this period, sorted by date then match_id to ensure stable order
+		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort")
 		period_start_date = _as_match_date(events_t["date"].iloc[0])
+		period_end_date = pd.Timestamp(events_t["date"].max()).normalize()
 		period_draw_history: list[tuple[int, float, int]] = []
 
 		# Ensure team entities exist before snapshotting.
 		for _, row in events_t.iterrows():
-			h_key: EntityKey = ("team", int(row["home_team_id"])) # h_key definition
+			h_key: EntityKey = ("team", int(row["home_team_id"]))
 			a_key: EntityKey = ("team", int(row["away_team_id"]))
 			# Important: first appearance should not accumulate fictitious inactivity.
 			if registry.get(h_key) is None:
@@ -385,7 +392,7 @@ def run_backtest(
 			and last_season is not None
 			and curr_season != last_season
 		):
-			form_tracker.reset_all() # reset form after every season change
+			form_tracker.reset_all()
 
 		if config.shock_enabled:
 			if last_season is not None and curr_season != last_season:
@@ -402,7 +409,7 @@ def run_backtest(
 					reset_sigma=config.shock_mid_reset_sigma,
 				)
 				mid_season_applied = True
-			
+
 		last_season = curr_season
 
 		base_snapshot = registry.snapshot()
@@ -416,12 +423,14 @@ def run_backtest(
 			)
 			for k, v in base_snapshot.items()
 		}
+		prediction_form_tracker = form_tracker.snapshot() if form_tracker is not None else None
+		prediction_team_home_tracker = team_home_tracker.snapshot() if team_home_tracker is not None else None
 
 		games_by_entity: dict[EntityKey, list[Game]] = {}
 		activity_date_by_entity: dict[EntityKey, date] = {}
 
 		# 1) Predict & build games for each match in this period.
-		for _, row in events_t.iterrows(): # iterate matches in this period
+		for _, row in events_t.iterrows():
 			h_key = ("team", int(row["home_team_id"]))
 			a_key = ("team", int(row["away_team_id"]))
 			match_date = _as_match_date(row["date"])
@@ -441,8 +450,8 @@ def run_backtest(
 
 			# Prediction uses team ratings regardless of rating_mode (Spec §2.4).
 			team_home_advantage_R = float(config.home_advantage_R)
-			if team_home_tracker is not None:
-				team_home_advantage_R = float(team_home_tracker.get(h_key))
+			if prediction_team_home_tracker is not None:
+				team_home_advantage_R = float(prediction_team_home_tracker.get(h_key))
 			base_H = team_home_advantage_R + tactical_delta_R
 			home_E_base = predict_home_E(
 				rating_system=config.rating_system,
@@ -455,13 +464,13 @@ def run_backtest(
 			home_form = 0.0
 			away_form = 0.0
 			form_delta_R = 0.0
-			if form_tracker is not None:
-				home_form = float(form_tracker.get(h_key))
-				away_form = float(form_tracker.get(a_key))
+			if prediction_form_tracker is not None:
+				home_form = float(prediction_form_tracker.get(h_key))
+				away_form = float(prediction_form_tracker.get(a_key))
 				form_delta_R = float(config.form_beta_R) * (home_form - away_form)
 
 			home_E_scalar = float(home_E_base)
-			if form_tracker is not None and form_delta_R != 0.0:
+			if prediction_form_tracker is not None and form_delta_R != 0.0:
 				home_E_scalar = float(
 					predict_home_E(
 						rating_system=config.rating_system,
@@ -485,6 +494,19 @@ def run_backtest(
 				home_E = float(home_win_prob + 0.5 * draw_prob)
 				ordered_logit_n_fit = float(draw_model_params.n_fit)
 
+			# Update score term: discrete S by default, or MOV S~ if enabled.
+			if config.mov_enabled and ("home_goals" in row) and ("away_goals" in row):
+				S_home_update = float(mov_S_tilde(int(row["home_goals"]), int(row["away_goals"]), config.mov_lambda))
+				S_away_update = 1.0 - S_home_update
+			else:
+				S_home_update = float(row["S_home"])
+				S_away_update = float(row["S_away"])
+
+			# Update-time dominance weighting (confidence weight) if enabled.
+			omega = 1.0
+			if config.dominance_weighting_enabled:
+				omega = float(compute_dominance_weight(row, config, score_home=S_home_update))
+
 			pred_row: dict[str, Any] = {
 				"match_id": int(row["match_id"]),
 				"date": row["date"],
@@ -501,6 +523,9 @@ def run_backtest(
 				"away_sigma": float(a_eff.sigma),
 				"home_E": float(home_E),
 				"S_home": float(row["S_home"]),
+				"mov_S_home": float(S_home_update),
+				"mov_S_away": float(S_away_update),
+				"dominance_omega": float(omega),
 			}
 			if config.draw_model == "ordered_logit":
 				pred_row["home_E_scalar"] = float(home_E_scalar)
@@ -508,10 +533,9 @@ def run_backtest(
 				pred_row["draw_prob"] = float(draw_prob)
 				pred_row["away_win_prob"] = float(away_win_prob)
 				pred_row["ordered_logit_n_fit"] = float(ordered_logit_n_fit)
-			if team_home_tracker is not None:
+			if prediction_team_home_tracker is not None:
 				pred_row["team_home_advantage_R"] = float(team_home_advantage_R)
-
-			if form_tracker is not None:
+			if prediction_form_tracker is not None:
 				pred_row["home_E_base"] = float(home_E_base)
 				pred_row["form_home"] = float(home_form)
 				pred_row["form_away"] = float(away_form)
@@ -524,6 +548,9 @@ def run_backtest(
 			# Optional: add market benchmark (pre-match) columns.
 			if config.market_benchmark_enabled:
 				pH, pD, pA = consensus_market_probs(row, list(config.market_bookmakers))
+				pred_row["market_home_prob"] = float(pH)
+				pred_row["market_draw_prob"] = float(pD)
+				pred_row["market_away_prob"] = float(pA)
 				pred_row["market_pH"] = float(pH)
 				pred_row["market_pD"] = float(pD)
 				pred_row["market_pA"] = float(pA)
@@ -555,19 +582,6 @@ def run_backtest(
 				form_tracker.update_from_home_residual(h_key, a_key, r_star)
 
 			# 2) Build per-entity games for this rating period.
-			# Update score term: discrete S by default, or MOV S~ if enabled.
-			if config.mov_enabled and ("home_goals" in row) and ("away_goals" in row):
-				S_home_update = float(mov_S_tilde(int(row["home_goals"]), int(row["away_goals"]), config.mov_lambda))
-				S_away_update = 1.0 - S_home_update
-			else:
-				S_home_update = float(row["S_home"])
-				S_away_update = float(row["S_away"])
-
-			# Update-time dominance weighting (confidence weight) if enabled.
-			omega = 1.0
-			if config.dominance_weighting_enabled:
-				omega = float(compute_dominance_weight(row, config, score_home=S_home_update))
-
 			# --- Team-mode games (always created for team and hybrid modes) ---
 			if config.rating_mode in ("team", "hybrid"):
 				games_by_entity.setdefault(h_key, []).append(
@@ -702,25 +716,160 @@ def run_backtest(
 			cur.last_active_date = new_state.last_active_date
 
 		if include_historical_ratings:
-			for key, state in registry._states.items():
-				if key[0] == "team":
-					historical_ratings.append({
-						"season": curr_season,
-						"stage": curr_stage,
-						"team_id": key[1],
+			for key in sorted(registry.keys(), key=lambda item: (item[0], item[1])):
+				state = registry.get(key)
+				if state is None:
+					continue
+				historical_ratings.append(
+					{
+						"period_index": int(t),
+						"date_end": period_end_date,
+						"entity_type": str(key[0]),
+						"entity_id": int(key[1]),
 						"R": float(state.R),
 						"RD": float(state.RD),
 						"sigma": float(state.sigma),
-					})
+					}
+				)
 
 		if config.draw_model == "ordered_logit" and period_draw_history:
 			draw_history.extend(period_draw_history)
 
 	pred_df = pd.DataFrame(pred_rows)
-	# Enforce deterministic output order.
-	pred_df = pred_df.sort_values(["date", "match_id"], kind="mergesort")
+	if len(pred_df) > 0:
+		# Enforce deterministic output order.
+		pred_df = pred_df.sort_values(["date", "match_id"], kind="mergesort").reset_index(drop=True)
+		S_home_arr = pred_df["S_home"].to_numpy(dtype=float)
+		home_E_arr = pred_df["home_E"].to_numpy(dtype=float)
+		scalar_col = "home_E_scalar" if "home_E_scalar" in pred_df.columns else "home_E"
+		home_E_scalar_arr = pred_df[scalar_col].to_numpy(dtype=float)
+		pred_df["brier_loss"] = (pred_df["S_home"].astype(float) - pred_df["home_E"].astype(float)) ** 2
+		pred_df["brier_loss_scalar"] = (pred_df["S_home"].astype(float) - pred_df[scalar_col].astype(float)) ** 2
+	else:
+		S_home_arr = np.asarray([], dtype=float)
+		home_E_arr = np.asarray([], dtype=float)
+		home_E_scalar_arr = np.asarray([], dtype=float)
 
-	brier = brier_score_expected(pred_df["S_home"].to_numpy(), pred_df["home_E"].to_numpy())
+	if "home_win_prob" in pred_df.columns:
+		pred_df["log_loss_1x2"] = float("nan")
+		pred_df["rps_loss"] = float("nan")
+		model_1x2_mask = pred_df[["home_win_prob", "draw_prob", "away_win_prob"]].notna().all(axis=1)
+		if int(model_1x2_mask.sum()) > 0:
+			pred_df.loc[model_1x2_mask, "log_loss_1x2"] = multiclass_log_loss_1x2_losses(
+				pred_df.loc[model_1x2_mask, "S_home"].to_numpy(),
+				pred_df.loc[model_1x2_mask, "home_win_prob"].to_numpy(),
+				pred_df.loc[model_1x2_mask, "draw_prob"].to_numpy(),
+				pred_df.loc[model_1x2_mask, "away_win_prob"].to_numpy(),
+			)
+			pred_df.loc[model_1x2_mask, "rps_loss"] = ranked_probability_score_losses_1x2(
+				pred_df.loc[model_1x2_mask, "S_home"].to_numpy(),
+				pred_df.loc[model_1x2_mask, "home_win_prob"].to_numpy(),
+				pred_df.loc[model_1x2_mask, "draw_prob"].to_numpy(),
+				pred_df.loc[model_1x2_mask, "away_win_prob"].to_numpy(),
+			)
+
+	market_brier = float("nan")
+	market_delta = float("nan")
+	bss_vs_market = float("nan")
+	market_n_predictions = 0
+	market_multiclass_log_loss = float("nan")
+	market_rps = float("nan")
+	market_n_1x2_predictions = 0
+	market_calibration_expected_score: pd.DataFrame | None = None
+	market_mask = pd.Series(False, index=pred_df.index, dtype=bool)
+	market_prob_mask = pd.Series(False, index=pred_df.index, dtype=bool)
+	if "market_home_E" in pred_df.columns:
+		pred_df["market_brier_loss"] = float("nan")
+		market_mask = pred_df["market_home_E"].notna()
+		market_n_predictions = int(market_mask.sum())
+		if market_n_predictions > 0:
+			pred_df.loc[market_mask, "market_brier_loss"] = (
+				pred_df.loc[market_mask, "S_home"].astype(float)
+				- pred_df.loc[market_mask, "market_home_E"].astype(float)
+			) ** 2
+			market_brier = float(
+				brier_score_expected(
+					pred_df.loc[market_mask, "S_home"].to_numpy(),
+					pred_df.loc[market_mask, "market_home_E"].to_numpy(),
+				)
+			)
+			model_brier_on_market_subset = float(
+				brier_score_expected(
+					pred_df.loc[market_mask, "S_home"].to_numpy(),
+					pred_df.loc[market_mask, "home_E"].to_numpy(),
+				)
+			)
+			market_delta = float(model_brier_on_market_subset - market_brier)
+			if market_brier > 0.0:
+				bss_vs_market = float(1.0 - (model_brier_on_market_subset / market_brier))
+			market_calibration_expected_score = calibration_table(
+				pred_df.loc[market_mask, ["market_home_E", "S_home"]].rename(columns={"market_home_E": "home_E"})
+			)
+
+	if "market_home_prob" in pred_df.columns:
+		pred_df["market_log_loss_1x2"] = float("nan")
+		pred_df["market_rps_loss"] = float("nan")
+		market_prob_mask = pred_df[["market_home_prob", "market_draw_prob", "market_away_prob"]].notna().all(axis=1)
+		market_n_1x2_predictions = int(market_prob_mask.sum())
+		if market_n_1x2_predictions > 0:
+			pred_df.loc[market_prob_mask, "market_log_loss_1x2"] = multiclass_log_loss_1x2_losses(
+				pred_df.loc[market_prob_mask, "S_home"].to_numpy(),
+				pred_df.loc[market_prob_mask, "market_home_prob"].to_numpy(),
+				pred_df.loc[market_prob_mask, "market_draw_prob"].to_numpy(),
+				pred_df.loc[market_prob_mask, "market_away_prob"].to_numpy(),
+			)
+			pred_df.loc[market_prob_mask, "market_rps_loss"] = ranked_probability_score_losses_1x2(
+				pred_df.loc[market_prob_mask, "S_home"].to_numpy(),
+				pred_df.loc[market_prob_mask, "market_home_prob"].to_numpy(),
+				pred_df.loc[market_prob_mask, "market_draw_prob"].to_numpy(),
+				pred_df.loc[market_prob_mask, "market_away_prob"].to_numpy(),
+			)
+			market_multiclass_log_loss = float(pred_df.loc[market_prob_mask, "market_log_loss_1x2"].mean())
+			market_rps = float(pred_df.loc[market_prob_mask, "market_rps_loss"].mean())
+
+	brier = brier_score_expected(S_home_arr, home_E_arr)
+	brier_scalar = brier_score_expected(S_home_arr, home_E_scalar_arr)
+
+	calibration_expected_score = calibration_table(pred_df)
+	if "home_win_prob" in pred_df.columns:
+		calibration_home_win = outcome_calibration_table(pred_df, prob_col="home_win_prob", outcome="home")
+		calibration_draw = outcome_calibration_table(pred_df, prob_col="draw_prob", outcome="draw")
+		calibration_away_win = outcome_calibration_table(pred_df, prob_col="away_win_prob", outcome="away")
+	else:
+		calibration_home_win = pd.DataFrame(columns=["bin", "n", "mean_p", "observed_rate", "brier"])
+		calibration_draw = pd.DataFrame(columns=["bin", "n", "mean_p", "observed_rate", "brier"])
+		calibration_away_win = pd.DataFrame(columns=["bin", "n", "mean_p", "observed_rate", "brier"])
+
+	n_1x2_predictions = 0
+	multiclass_log_loss = float("nan")
+	rps = float("nan")
+	if "home_win_prob" in pred_df.columns:
+		model_1x2_mask = pred_df[["home_win_prob", "draw_prob", "away_win_prob"]].notna().all(axis=1)
+		n_1x2_predictions = int(model_1x2_mask.sum())
+		if n_1x2_predictions > 0:
+			multiclass_log_loss = float(pred_df.loc[model_1x2_mask, "log_loss_1x2"].mean())
+			rps = float(pred_df.loc[model_1x2_mask, "rps_loss"].mean())
+
+	team_home_advantages_df: pd.DataFrame | None = None
+	if team_home_tracker is not None:
+		team_home_advantages_df = pd.DataFrame(team_home_tracker.to_rows())
+		if len(team_home_advantages_df) == 0:
+			team_home_advantages_df = pd.DataFrame(columns=["team_id", "team_home_advantage_R", "home_matches"])
+		else:
+			team_home_advantages_df = team_home_advantages_df.sort_values(["team_id"], kind="mergesort").reset_index(drop=True)
+
+	historical_ratings_df: pd.DataFrame | None = None
+	if include_historical_ratings:
+		historical_ratings_df = pd.DataFrame(historical_ratings)
+		if len(historical_ratings_df) == 0:
+			historical_ratings_df = pd.DataFrame(
+				columns=["period_index", "date_end", "entity_type", "entity_id", "R", "RD", "sigma"]
+			)
+		else:
+			historical_ratings_df = historical_ratings_df.sort_values(
+				["period_index", "entity_type", "entity_id"],
+				kind="mergesort",
+			).reset_index(drop=True)
 
 	artifacts: dict[str, str] = {}
 	if output_dir is not None:
@@ -733,40 +882,69 @@ def run_backtest(
 		artifacts["predictions_csv"] = str(pred_path)
 		artifacts["current_ratings_csv"] = str(ratings_path)
 
+		calibration_expected_path = out / "calibration_expected_score.csv"
+		calibration_home_path = out / "calibration_home_win.csv"
+		calibration_draw_path = out / "calibration_draw.csv"
+		calibration_away_path = out / "calibration_away_win.csv"
+		calibration_expected_score.to_csv(calibration_expected_path, index=False)
+		calibration_home_win.to_csv(calibration_home_path, index=False)
+		calibration_draw.to_csv(calibration_draw_path, index=False)
+		calibration_away_win.to_csv(calibration_away_path, index=False)
+		artifacts["calibration_expected_score_csv"] = str(calibration_expected_path)
+		artifacts["calibration_home_win_csv"] = str(calibration_home_path)
+		artifacts["calibration_draw_csv"] = str(calibration_draw_path)
+		artifacts["calibration_away_win_csv"] = str(calibration_away_path)
+
+		if market_calibration_expected_score is not None:
+			market_calibration_path = out / "market_calibration_expected_score.csv"
+			market_calibration_expected_score.to_csv(market_calibration_path, index=False)
+			artifacts["market_calibration_expected_score_csv"] = str(market_calibration_path)
+
+		if historical_ratings_df is not None:
+			history_path = out / "ratings_history.parquet"
+			history_fallback_path = history_path.with_suffix(".csv")
+			try:
+				write_ratings_history(historical_ratings_df, str(history_path))
+			except RuntimeError as exc:
+				logger.warning("Ratings history parquet write failed; using CSV fallback if available: %s", exc)
+			if history_path.exists():
+				artifacts["ratings_history_parquet"] = str(history_path)
+			elif history_fallback_path.exists():
+				artifacts["ratings_history_csv"] = str(history_fallback_path)
+
+		if team_home_advantages_df is not None:
+			team_home_path = out / "team_home_advantages.csv"
+			team_home_advantages_df.to_csv(team_home_path, index=False)
+			artifacts["team_home_advantages_csv"] = str(team_home_path)
+
 	result: dict[str, Any] = {
 		"brier": float(brier),
+		"brier_scalar": float(brier_scalar),
 		"n_predictions": int(len(pred_df)),
 		"periods": int(len(periods)),
 		"artifacts": artifacts,
 		"config": asdict(config),
+		"n_1x2_predictions": int(n_1x2_predictions),
+		"multiclass_log_loss": float(multiclass_log_loss),
+		"rps": float(rps),
+		"market_brier": float(market_brier),
+		"market_multiclass_log_loss": float(market_multiclass_log_loss),
+		"market_rps": float(market_rps),
+		"market_delta": float(market_delta),
+		"bss_vs_market": float(bss_vs_market),
+		"market_n_predictions": int(market_n_predictions),
+		"market_n_1x2_predictions": int(market_n_1x2_predictions),
+		"calibration_expected_score": calibration_expected_score,
+		"calibration_home_win": calibration_home_win,
+		"calibration_draw": calibration_draw,
+		"calibration_away_win": calibration_away_win,
 	}
-	result["n_1x2_predictions"] = 0
-	result["multiclass_log_loss"] = float("nan")
-	result["rps"] = float("nan")
-	if config.draw_model == "ordered_logit":
-		mask = pred_df[["home_win_prob", "draw_prob", "away_win_prob"]].notna().all(axis=1)
-		result["n_1x2_predictions"] = int(mask.sum())
-		if int(mask.sum()) > 0:
-			result["multiclass_log_loss"] = float(
-				multiclass_log_loss_1x2(
-					pred_df.loc[mask, "S_home"].to_numpy(),
-					pred_df.loc[mask, "home_win_prob"].to_numpy(),
-					pred_df.loc[mask, "draw_prob"].to_numpy(),
-					pred_df.loc[mask, "away_win_prob"].to_numpy(),
-				)
-			)
-			result["rps"] = float(
-				ranked_probability_score(
-					pred_df.loc[mask, "S_home"].to_numpy(),
-					pred_df.loc[mask, "home_win_prob"].to_numpy(),
-					pred_df.loc[mask, "draw_prob"].to_numpy(),
-					pred_df.loc[mask, "away_win_prob"].to_numpy(),
-				)
-			)
+	if market_calibration_expected_score is not None:
+		result["market_calibration_expected_score"] = market_calibration_expected_score
 	if return_predictions:
 		result["predictions"] = pred_df
-	if team_home_tracker is not None:
-		result["team_home_advantages"] = pd.DataFrame(team_home_tracker.to_rows())
-	if include_historical_ratings:
-		result["historical_ratings"] = pd.DataFrame(historical_ratings)
+	if team_home_advantages_df is not None:
+		result["team_home_advantages"] = team_home_advantages_df
+	if historical_ratings_df is not None:
+		result["historical_ratings"] = historical_ratings_df
 	return result

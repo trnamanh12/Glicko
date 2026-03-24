@@ -25,6 +25,17 @@ def _matches_df(second_match_date: str) -> pd.DataFrame:
     return df
 
 
+def _team1_after_first_period(res: dict) -> pd.Series:
+    preds = res["predictions"]
+    hist = res["historical_ratings"]
+    first_period = int(preds.iloc[0]["period_index"])
+    return hist[
+        (hist["period_index"] == first_period)
+        & (hist["entity_type"] == "team")
+        & (hist["entity_id"] == 1)
+    ].iloc[0]
+
+
 def test_day_based_inactivity_has_no_growth_at_seven_day_gap():
     config = GlickoConfig(
         rating_system="glicko1",
@@ -44,8 +55,7 @@ def test_day_based_inactivity_has_no_growth_at_seven_day_gap():
     )
 
     preds = res["predictions"]
-    hist = res["historical_ratings"]
-    team1_after_match1 = hist[(hist["stage"] == 1) & (hist["team_id"] == 1)].iloc[0]
+    team1_after_match1 = _team1_after_first_period(res)
 
     assert preds.iloc[1]["home_RD"] == pytest.approx(team1_after_match1["RD"], abs=1e-9)
 
@@ -69,8 +79,7 @@ def test_day_based_inactivity_scales_with_elapsed_days_beyond_grace():
     )
 
     preds = res["predictions"]
-    hist = res["historical_ratings"]
-    team1_after_match1 = hist[(hist["stage"] == 1) & (hist["team_id"] == 1)].iloc[0]
+    team1_after_match1 = _team1_after_first_period(res)
     expected_rd = inflate_rd_glicko1(float(team1_after_match1["RD"]), config.c, 2.0, config.rd_max)
 
     assert preds.iloc[1]["home_RD"] == pytest.approx(expected_rd, abs=1e-9)
@@ -93,8 +102,7 @@ def test_period_based_inactivity_mode_remains_available():
     )
 
     preds = res["predictions"]
-    hist = res["historical_ratings"]
-    team1_after_match1 = hist[(hist["stage"] == 1) & (hist["team_id"] == 1)].iloc[0]
+    team1_after_match1 = _team1_after_first_period(res)
     expected_rd = inflate_rd_glicko1(float(team1_after_match1["RD"]), config.c, 1.0, config.rd_max)
 
     assert preds.iloc[1]["home_RD"] == pytest.approx(expected_rd, abs=1e-9)

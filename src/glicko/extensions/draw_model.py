@@ -23,7 +23,7 @@ class OrderedLogitParams:
     theta1: float
     theta2: float
     beta: float
-    n_fit: int
+    n_fit: int 
 
 
 def clip_prob(p: np.ndarray | float, *, eps: float = MIN_PROB) -> np.ndarray | float:
@@ -229,6 +229,9 @@ def ranked_probability_score_1x2(
 
     F1 = pA
     F2 = pA + pD
-    O1 = (y_arr <= 0).astype(float)
+    O1 = (y_arr <= 0).astype(float) 
+    # the true cumulative distribution function for the observed outcome, 
+    # where O1 is 1 if the outcome is away (0) and 0 otherwise, and O2 is 1 
+    # if the outcome is away (0) or draw (1) and 0 if it's home (2)
     O2 = (y_arr <= 1).astype(float)
     return float(0.5 * np.mean((F1 - O1) ** 2 + (F2 - O2) ** 2))
