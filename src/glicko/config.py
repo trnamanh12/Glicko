@@ -12,6 +12,7 @@ InactivityMode = Literal["periods", "days_break_aware"]
 DrawModel = Literal["none", "ordered_logit", "empirical_gap", "market_gap", "davidson"]
 OrderedLogitRefitMode = Literal["expanding", "rolling"]
 LinkFunction = Literal["logistic", "student_t"]
+MovModel = Literal["logistic", "surprise_adjusted"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +38,7 @@ class GlickoConfig:
     home_advantage_R: float = 0.0
     team_home_advantage_enabled: bool = False
     team_home_advantage_alpha: float = 0.15
-    team_home_advantage_k_R: float = 35.0
+    team_home_advantage_k_R: float = 30.0
 
     # --- Glicko-1 ---
     # q is computed as ln(10)/400 and exposed as a property.
@@ -58,6 +59,7 @@ class GlickoConfig:
 
     # --- V2 toggles (extensions) ---
     mov_enabled: bool = False
+    mov_model: MovModel = "logistic"
     mov_lambda: float = 0.7
 
     # --- RQ3: Momentum / form factor (prediction-time only) ---
@@ -65,9 +67,15 @@ class GlickoConfig:
     # prediction-time rating shift; it must not affect stored ratings.
     form_enabled: bool = False
     form_rho: float = 0.85
-    form_beta_R: float = 50.0
+    form_beta_R: float = 50.0 
     form_residual_clip: float = 5.0
     form_reset_on_season: bool = True
+
+    # --- Experimental unbeaten-streak covariate (prediction-time only) ---
+    unbeaten_enabled: bool = False
+    unbeaten_beta_R: float = 10.0
+    unbeaten_cap_matches: int = 5
+    unbeaten_reset_on_season: bool = True
 
     draw_model: DrawModel = "none"
     ordered_logit_min_matches: int = 200
@@ -138,6 +146,11 @@ class GlickoConfig:
             raise ValueError(
                 "link_function must be one of 'logistic'|'student_t', "
                 f"got {self.link_function!r}"
+            )
+        if self.mov_model not in ("logistic", "surprise_adjusted"):
+            raise ValueError(
+                "mov_model must be one of 'logistic'|'surprise_adjusted', "
+                f"got {self.mov_model!r}"
             )
 
         for name, val in (
@@ -227,6 +240,7 @@ class GlickoConfig:
             ("form_rho", self.form_rho),
             ("form_beta_R", self.form_beta_R),
             ("form_residual_clip", self.form_residual_clip),
+            ("unbeaten_beta_R", self.unbeaten_beta_R),
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
@@ -236,6 +250,18 @@ class GlickoConfig:
             raise ValueError(f"form_beta_R must be >= 0, got {self.form_beta_R!r}")
         if self.form_residual_clip <= 0.0:
             raise ValueError(f"form_residual_clip must be > 0, got {self.form_residual_clip!r}")
+        if self.unbeaten_beta_R < 0.0:
+            raise ValueError(f"unbeaten_beta_R must be >= 0, got {self.unbeaten_beta_R!r}")
+        if isinstance(self.unbeaten_cap_matches, bool) or not isinstance(self.unbeaten_cap_matches, int):
+            raise ValueError(
+                "unbeaten_cap_matches must be an integer > 0, "
+                f"got {self.unbeaten_cap_matches!r}"
+            )
+        if self.unbeaten_cap_matches <= 0:
+            raise ValueError(
+                "unbeaten_cap_matches must be > 0, "
+                f"got {self.unbeaten_cap_matches!r}"
+            )
 
         if self.draw_model not in ("none", "ordered_logit", "empirical_gap", "market_gap", "davidson"):
             raise ValueError(

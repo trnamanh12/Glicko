@@ -57,7 +57,7 @@ class FormTracker:
     """Online tracker for per-entity form."""
 
     rho: float = 0.85
-    residual_clip: float = 5.0
+    residual_clip: float = 5.0 # defensive clipping for standardized residuals before form updates
     _state: dict[EntityKey, float] = field(default_factory=dict)
 
     def reset_all(self) -> None:
@@ -83,7 +83,7 @@ class FormTracker:
         Because S_away = 1 - S_home and E_away = 1 - E_home, the away residual is
         -r*_home under the same variance proxy.
         """
-        r = float(r_star_home) # r_star_home is 
+        r = float(r_star_home) # r_star_home is the standardized residual for the home team; the away team gets -r_star_home
         # Defensive clipping (also performed by standardized_residual, but keep robust
         # if callers supply a raw value).
         c = float(self.residual_clip) 

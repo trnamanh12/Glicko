@@ -7,6 +7,7 @@ from glicko.config import GlickoConfig
 from glicko.eval.ablation import run_ablation
 from glicko.eval.backtest import run_backtest
 from glicko.eval.metrics import brier_score_expected, multiclass_log_loss_1x2, ranked_probability_score
+from glicko.extensions.mov import mov_S_tilde
 
 
 def _tiny_matches_df() -> pd.DataFrame:
@@ -56,6 +57,54 @@ def _weekly_form_matches_df() -> pd.DataFrame:
             "home_goals": [1, 0],
             "away_goals": [0, 0],
             "S_home": [1.0, 0.5],
+        }
+    )
+
+
+def _weekly_unbeaten_matches_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "match_id": [1, 2],
+            "date": ["2020-01-06", "2020-01-08"],
+            "season": ["2019/2020", "2019/2020"],
+            "stage": [1, 2],
+            "home_team_id": [1, 2],
+            "away_team_id": [2, 1],
+            "home_goals": [1, 0],
+            "away_goals": [0, 0],
+            "S_home": [1.0, 0.5],
+        }
+    )
+
+
+def _unbeaten_cap_matches_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "match_id": [1, 2, 3, 4],
+            "date": ["2020-01-01", "2020-01-08", "2020-01-15", "2020-01-22"],
+            "season": ["2019/2020"] * 4,
+            "stage": [1, 2, 3, 4],
+            "home_team_id": [1, 1, 1, 1],
+            "away_team_id": [2, 2, 2, 2],
+            "home_goals": [1, 1, 1, 1],
+            "away_goals": [0, 0, 0, 0],
+            "S_home": [1.0, 1.0, 1.0, 1.0],
+        }
+    )
+
+
+def _unbeaten_draw_carry_matches_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "match_id": [1, 2, 3],
+            "date": ["2020-01-01", "2020-01-08", "2020-01-15"],
+            "season": ["2019/2020"] * 3,
+            "stage": [1, 2, 3],
+            "home_team_id": [1, 2, 1],
+            "away_team_id": [2, 1, 2],
+            "home_goals": [1, 0, 0],
+            "away_goals": [0, 0, 0],
+            "S_home": [1.0, 0.5, 0.5],
         }
     )
 
@@ -176,6 +225,142 @@ def test_form_extension_is_frozen_within_weekly_period():
     assert p1["form_delta_R"].tolist() == pytest.approx([0.0, 0.0])
     assert p1["home_E"].tolist() == pytest.approx(p1["home_E_base"].tolist())
     assert p1["home_E"].tolist() == pytest.approx(p0["home_E"].tolist())
+
+
+def test_unbeaten_extension_affects_later_match_only():
+    base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
+    with_unbeaten = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        unbeaten_enabled=True,
+        unbeaten_beta_R=50.0,
+        unbeaten_cap_matches=5,
+    )
+
+    res0 = run_backtest(_tiny_matches_df(), base, return_predictions=True)
+    res1 = run_backtest(_tiny_matches_df(), with_unbeaten, return_predictions=True)
+    p0 = res0["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+    p1 = res1["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert "unbeaten_home" not in p0.columns
+    assert set(["unbeaten_home", "unbeaten_away", "unbeaten_delta_R"]).issubset(p1.columns)
+    assert p1["unbeaten_home"].tolist()[0] == 0
+    assert p1["unbeaten_away"].tolist()[0] == 0
+    assert float(p1.loc[0, "home_E"]) == pytest.approx(float(p0.loc[0, "home_E"]))
+
+    assert float(p1.loc[1, "unbeaten_home"]) == pytest.approx(0.0)
+    assert float(p1.loc[1, "unbeaten_away"]) == pytest.approx(1.0)
+    assert float(p1.loc[1, "unbeaten_delta_R"]) == pytest.approx(-50.0)
+    assert float(p1.loc[1, "home_E"]) < float(p0.loc[1, "home_E"])
+
+
+def test_unbeaten_extension_is_frozen_within_weekly_period():
+    base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="weekly")
+    with_unbeaten = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="weekly",
+        unbeaten_enabled=True,
+        unbeaten_beta_R=50.0,
+        unbeaten_cap_matches=5,
+    )
+
+    res0 = run_backtest(_weekly_unbeaten_matches_df(), base, return_predictions=True)
+    res1 = run_backtest(_weekly_unbeaten_matches_df(), with_unbeaten, return_predictions=True)
+    p0 = res0["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+    p1 = res1["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert p1["unbeaten_home"].tolist() == [0, 0]
+    assert p1["unbeaten_away"].tolist() == [0, 0]
+    assert p1["unbeaten_delta_R"].tolist() == pytest.approx([0.0, 0.0])
+    assert p1["home_E"].tolist() == pytest.approx(p0["home_E"].tolist())
+
+
+def test_unbeaten_extension_caps_exposed_streak_length():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        unbeaten_enabled=True,
+        unbeaten_beta_R=10.0,
+        unbeaten_cap_matches=2,
+    )
+
+    pred = run_backtest(_unbeaten_cap_matches_df(), cfg, return_predictions=True)["predictions"]
+    pred = pred.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert pred["unbeaten_home"].tolist() == [0, 1, 2, 2]
+    assert pred["unbeaten_away"].tolist() == [0, 0, 0, 0]
+    assert pred["unbeaten_delta_R"].tolist() == pytest.approx([0.0, 10.0, 20.0, 20.0])
+
+
+def test_unbeaten_draw_result_carries_streak_for_both_teams():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        unbeaten_enabled=True,
+        unbeaten_beta_R=10.0,
+        unbeaten_cap_matches=5,
+    )
+
+    pred = run_backtest(_unbeaten_draw_carry_matches_df(), cfg, return_predictions=True)["predictions"]
+    pred = pred.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert pred.loc[2, "unbeaten_home"] == 2
+    assert pred.loc[2, "unbeaten_away"] == 1
+    assert float(pred.loc[2, "unbeaten_delta_R"]) == pytest.approx(10.0)
+
+
+def test_form_and_unbeaten_extensions_are_additive_and_keep_home_E_base():
+    base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
+    with_form = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        form_enabled=True,
+        form_rho=0.85,
+        form_beta_R=50.0,
+        form_residual_clip=5.0,
+    )
+    with_unbeaten = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        unbeaten_enabled=True,
+        unbeaten_beta_R=25.0,
+        unbeaten_cap_matches=5,
+    )
+    with_both = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        form_enabled=True,
+        form_rho=0.85,
+        form_beta_R=50.0,
+        form_residual_clip=5.0,
+        unbeaten_enabled=True,
+        unbeaten_beta_R=25.0,
+        unbeaten_cap_matches=5,
+    )
+
+    p0 = run_backtest(_tiny_matches_df(), base, return_predictions=True)["predictions"]
+    p_form = run_backtest(_tiny_matches_df(), with_form, return_predictions=True)["predictions"]
+    p_unbeaten = run_backtest(_tiny_matches_df(), with_unbeaten, return_predictions=True)["predictions"]
+    p_both = run_backtest(_tiny_matches_df(), with_both, return_predictions=True)["predictions"]
+
+    p0 = p0.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+    p_form = p_form.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+    p_unbeaten = p_unbeaten.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+    p_both = p_both.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert set(["home_E_base", "form_delta_R", "unbeaten_delta_R"]).issubset(p_both.columns)
+    assert float(p_both.loc[1, "home_E_base"]) == pytest.approx(float(p0.loc[1, "home_E"]))
+    assert float(p_both.loc[1, "form_delta_R"]) < 0.0
+    assert float(p_both.loc[1, "unbeaten_delta_R"]) < 0.0
+    assert float(p_both.loc[1, "home_E"]) < float(p_form.loc[1, "home_E"])
+    assert float(p_both.loc[1, "home_E"]) < float(p_unbeaten.loc[1, "home_E"])
 
 
 def test_run_ablation_returns_table_with_baseline_and_delta():
@@ -313,6 +498,83 @@ def test_prediction_rows_include_mov_and_dominance_diagnostics_when_enabled():
     assert set(["mov_S_home", "mov_S_away", "dominance_omega", "brier_loss", "brier_loss_scalar"]).issubset(pred.columns)
     assert float(pred.loc[0, "mov_S_home"]) != pytest.approx(float(pred.loc[0, "S_home"]))
     assert float(pred.loc[0, "dominance_omega"]) > 1.0
+
+
+def test_surprise_adjusted_mov_exports_anchor_and_margin_scale():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        mov_enabled=True,
+        mov_model="surprise_adjusted",
+    )
+    pred = run_backtest(_mov_dominance_matches_df(), cfg, return_predictions=True)["predictions"]
+
+    assert set(["mov_S_home", "mov_S_away", "mov_E_anchor", "mov_margin_scale"]).issubset(pred.columns)
+    assert float(pred.loc[0, "mov_E_anchor"]) == pytest.approx(0.5)
+    assert float(pred.loc[0, "mov_margin_scale"]) > 0.0
+    assert float(pred.loc[0, "mov_S_home"]) == pytest.approx(mov_S_tilde(3, 0, cfg.mov_lambda))
+
+
+def test_surprise_adjusted_mov_anchor_ignores_prediction_time_adjustments(tmp_path):
+    csv = tmp_path / "team_attr.csv"
+    csv.write_text(
+        "id,team_api_id,date,buildUpPlaySpeed,defencePressure\n"
+        "1,1,2019-01-01,80,60\n"
+        "2,2,2019-01-01,40,30\n"
+    )
+
+    base_cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        mov_enabled=True,
+        mov_model="surprise_adjusted",
+    )
+    feature_cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        mov_enabled=True,
+        mov_model="surprise_adjusted",
+        form_enabled=True,
+        form_rho=0.85,
+        form_beta_R=50.0,
+        form_residual_clip=5.0,
+        team_home_advantage_enabled=True,
+        tactical_covariate_enabled=True,
+        tactical_beta=5.0,
+        draw_model="ordered_logit",
+        ordered_logit_min_matches=3,
+    )
+
+    pred_base = run_backtest(_draw_model_matches_df(), base_cfg, return_predictions=True)["predictions"]
+    pred_feature = run_backtest(
+        _draw_model_matches_df(),
+        feature_cfg,
+        return_predictions=True,
+        team_attributes_csv=str(csv),
+    )["predictions"]
+
+    pred_base = pred_base.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+    pred_feature = pred_feature.sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert pred_feature["mov_E_anchor"].tolist() == pytest.approx(pred_base["mov_E_anchor"].tolist())
+    assert float(pred_feature.loc[3, "home_E"]) != pytest.approx(float(pred_base.loc[3, "home_E"]))
+
+
+def test_surprise_adjusted_mov_runs_in_hybrid_mode():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="hybrid",
+        period_mode="per_match",
+        mov_enabled=True,
+        mov_model="surprise_adjusted",
+    )
+    pred = run_backtest(_hybrid_matches_df(), cfg, return_predictions=True)["predictions"]
+
+    assert len(pred) == 2
+    assert set(["mov_S_home", "mov_S_away", "mov_E_anchor", "mov_margin_scale"]).issubset(pred.columns)
 
 
 def test_historical_ratings_full_schema_includes_player_rows_in_hybrid_mode():

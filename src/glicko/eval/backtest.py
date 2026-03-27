@@ -45,10 +45,11 @@ from glicko.extensions.draw_model import OrderedLogitParams, fit_ordered_logit, 
 from glicko.extensions.dominance import compute_dominance_weight
 from glicko.extensions.form import FormTracker, standardized_residual
 from glicko.extensions.market import consensus_market_probs, market_expected_score
-from glicko.extensions.mov import mov_S_tilde
+from glicko.extensions.mov import mov_S_tilde, mov_S_tilde_surprise_adjusted
 from glicko.extensions.positions import compute_position_weights
 from glicko.extensions.team_home_advantage import TeamHomeAdvantageTracker
 from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
+from glicko.extensions.unbeaten import UnbeatenStreakTracker
 from glicko.io.storage import write_current_ratings, write_predictions, write_ratings_history
 from glicko.types import EntityKey, EntityState, Game
 
@@ -327,6 +328,9 @@ def run_backtest(
 	form_tracker: FormTracker | None = None
 	if config.form_enabled:
 		form_tracker = FormTracker(rho=float(config.form_rho), residual_clip=float(config.form_residual_clip))
+	unbeaten_tracker: UnbeatenStreakTracker | None = None
+	if config.unbeaten_enabled:
+		unbeaten_tracker = UnbeatenStreakTracker()
 	team_home_tracker: TeamHomeAdvantageTracker | None = None
 	if config.team_home_advantage_enabled:
 		team_home_tracker = TeamHomeAdvantageTracker(
@@ -393,6 +397,13 @@ def run_backtest(
 			and curr_season != last_season
 		):
 			form_tracker.reset_all()
+		if (
+			unbeaten_tracker is not None
+			and config.unbeaten_reset_on_season
+			and last_season is not None
+			and curr_season != last_season
+		):
+			unbeaten_tracker.reset_all()
 
 		if config.shock_enabled:
 			if last_season is not None and curr_season != last_season:
@@ -424,6 +435,7 @@ def run_backtest(
 			for k, v in base_snapshot.items()
 		}
 		prediction_form_tracker = form_tracker.snapshot() if form_tracker is not None else None
+		prediction_unbeaten_tracker = unbeaten_tracker.snapshot() if unbeaten_tracker is not None else None
 		prediction_team_home_tracker = team_home_tracker.snapshot() if team_home_tracker is not None else None
 
 		games_by_entity: dict[EntityKey, list[Game]] = {}
@@ -469,14 +481,29 @@ def run_backtest(
 				away_form = float(prediction_form_tracker.get(a_key))
 				form_delta_R = float(config.form_beta_R) * (home_form - away_form)
 
+			unbeaten_home = 0
+			unbeaten_away = 0
+			unbeaten_delta_R = 0.0
+			if prediction_unbeaten_tracker is not None:
+				unbeaten_home = min(
+					int(prediction_unbeaten_tracker.get(h_key)),
+					int(config.unbeaten_cap_matches),
+				)
+				unbeaten_away = min(
+					int(prediction_unbeaten_tracker.get(a_key)),
+					int(config.unbeaten_cap_matches),
+				)
+				unbeaten_delta_R = float(config.unbeaten_beta_R) * float(unbeaten_home - unbeaten_away)
+
 			home_E_scalar = float(home_E_base)
-			if prediction_form_tracker is not None and form_delta_R != 0.0:
+			total_prediction_shift_R = float(form_delta_R + unbeaten_delta_R)
+			if total_prediction_shift_R != 0.0:
 				home_E_scalar = float(
 					predict_home_E(
 						rating_system=config.rating_system,
 						home_state=h_eff,
 						away_state=a_eff,
-						home_advantage_R=base_H + form_delta_R,
+						home_advantage_R=base_H + total_prediction_shift_R,
 						config=config,
 					)
 				)
@@ -494,9 +521,32 @@ def run_backtest(
 				home_E = float(home_win_prob + 0.5 * draw_prob)
 				ordered_logit_n_fit = float(draw_model_params.n_fit)
 
+			mov_E_anchor = float("nan")
+			mov_margin_scale = float("nan")
+
 			# Update score term: discrete S by default, or MOV S~ if enabled.
 			if config.mov_enabled and ("home_goals" in row) and ("away_goals" in row):
-				S_home_update = float(mov_S_tilde(int(row["home_goals"]), int(row["away_goals"]), config.mov_lambda))
+				if config.mov_model == "surprise_adjusted":
+					mov_E_anchor = float(
+						predict_home_E(
+							rating_system=config.rating_system,
+							home_state=h_eff,
+							away_state=a_eff,
+							home_advantage_R=0.0,
+							config=config,
+						)
+					)
+					S_home_update, mov_margin_scale = mov_S_tilde_surprise_adjusted(
+						S_home=float(row["S_home"]),
+						home_E_neutral=mov_E_anchor,
+						home_goals=int(row["home_goals"]),
+						away_goals=int(row["away_goals"]),
+						lambda_=config.mov_lambda,
+					)
+				else:
+					S_home_update = float(
+						mov_S_tilde(int(row["home_goals"]), int(row["away_goals"]), config.mov_lambda)
+					)
 				S_away_update = 1.0 - S_home_update
 			else:
 				S_home_update = float(row["S_home"])
@@ -527,6 +577,9 @@ def run_backtest(
 				"mov_S_away": float(S_away_update),
 				"dominance_omega": float(omega),
 			}
+			if config.mov_enabled and config.mov_model == "surprise_adjusted":
+				pred_row["mov_E_anchor"] = float(mov_E_anchor)
+				pred_row["mov_margin_scale"] = float(mov_margin_scale)
 			if config.draw_model == "ordered_logit":
 				pred_row["home_E_scalar"] = float(home_E_scalar)
 				pred_row["home_win_prob"] = float(home_win_prob)
@@ -540,6 +593,10 @@ def run_backtest(
 				pred_row["form_home"] = float(home_form)
 				pred_row["form_away"] = float(away_form)
 				pred_row["form_delta_R"] = float(form_delta_R)
+			if prediction_unbeaten_tracker is not None:
+				pred_row["unbeaten_home"] = int(unbeaten_home)
+				pred_row["unbeaten_away"] = int(unbeaten_away)
+				pred_row["unbeaten_delta_R"] = float(unbeaten_delta_R)
 
 			# Tactical diagnostic column.
 			if config.tactical_covariate_enabled:
@@ -580,6 +637,12 @@ def run_backtest(
 					clip=float(config.form_residual_clip),
 				)
 				form_tracker.update_from_home_residual(h_key, a_key, r_star)
+			if unbeaten_tracker is not None:
+				unbeaten_tracker.update_from_match_result(
+					h_key,
+					a_key,
+					float(row["S_home"]),
+				)
 
 			# 2) Build per-entity games for this rating period.
 			# --- Team-mode games (always created for team and hybrid modes) ---

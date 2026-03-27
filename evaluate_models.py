@@ -93,44 +93,44 @@ def main() -> None:
         rating_system="glicko2",
         rating_mode="team",
         period_mode="per_match",
-        home_advantage_R=60.0,
+        # home_advantage_R=60.0,
         tau=0.5,
     )
 
     team_configs = {
-        "+ Market Benchmark": GlickoConfig(
-            rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            market_benchmark_enabled=True,
-        ),
-        "+ Margin of Victory": GlickoConfig(
-            rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            mov_enabled=True, mov_lambda=0.7,
-        ),
-        "+ Ordered Logit Draw Model": GlickoConfig(
-            rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            draw_model="ordered_logit",
-        ),
-        "+ Tactical Covariate": GlickoConfig(
-            rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            tactical_covariate_enabled=True,
-        ),
-        "+ Dominance Weighting": GlickoConfig(
-            rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            dominance_weighting_enabled=True, dominance_kappa=0.3,
-        ),
-        "+ Form Tracker": GlickoConfig(
-            rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            form_enabled=True, form_rho=0.85, form_beta_R=50.0,
-        ),
+        # "+ Market Benchmark": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="team", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     market_benchmark_enabled=True,
+        # ),
+        # "+ Margin of Victory": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="team", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     mov_enabled=True, mov_lambda=0.7,
+        # ),
+        # "+ Ordered Logit Draw Model": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="team", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     draw_model="ordered_logit",
+        # ),
+        # "+ Tactical Covariate": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="team", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     tactical_covariate_enabled=True,
+        # ),
+        # "+ Dominance Weighting": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="team", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     dominance_weighting_enabled=True, dominance_kappa=0.3,
+        # ),
+        # "+ Form Tracker": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="team", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     form_enabled=True, form_rho=0.85, form_beta_R=50.0,
+        # ),
         "V2 Fully Extended (Team)": GlickoConfig(
             rating_system="glicko2", rating_mode="team", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
+            team_home_advantage_enabled=True, tau=0.5,
             market_benchmark_enabled=True,
             mov_enabled=True, mov_lambda=0.7,
             draw_model="ordered_logit",
@@ -174,24 +174,24 @@ def main() -> None:
     )
 
     player_configs = {
-        "+ FIFA Priors": GlickoConfig(
-            rating_system="glicko2", rating_mode="player", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            fifa_prior_enabled=True,
-        ),
-        "+ Position Weights": GlickoConfig(
-            rating_system="glicko2", rating_mode="player", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            position_weights_enabled=True,
-        ),
-        "+ Age Volatility": GlickoConfig(
-            rating_system="glicko2", rating_mode="player", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
-            age_volatility_enabled=True,
-        ),
+        # "+ FIFA Priors": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="player", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     fifa_prior_enabled=True,
+        # ),
+        # "+ Position Weights": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="player", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     position_weights_enabled=True,
+        # ),
+        # "+ Age Volatility": GlickoConfig(
+        #     rating_system="glicko2", rating_mode="player", period_mode="per_match",
+        #     home_advantage_R=60.0, tau=0.5,
+        #     age_volatility_enabled=True,
+        # ),
         "V2 Fully Extended (Player)": GlickoConfig(
             rating_system="glicko2", rating_mode="player", period_mode="per_match",
-            home_advantage_R=60.0, tau=0.5,
+            team_home_advantage_enabled=True, tau=0.5,
             market_benchmark_enabled=True,
             mov_enabled=True, mov_lambda=0.7,
             draw_model="ordered_logit",

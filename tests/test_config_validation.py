@@ -56,3 +56,23 @@ def test_inactivity_mode_must_be_known_value():
 def test_inactivity_unit_days_must_be_positive():
     with pytest.raises(ValueError, match="inactivity_unit_days"):
         GlickoConfig(inactivity_unit_days=0.0)
+
+
+def test_mov_model_accepts_surprise_adjusted():
+    cfg = GlickoConfig(mov_model="surprise_adjusted")
+    assert cfg.mov_model == "surprise_adjusted"
+
+
+def test_mov_model_must_be_known_value():
+    with pytest.raises(ValueError, match="mov_model must be one of"):
+        GlickoConfig(mov_model="unknown")  # type: ignore[arg-type]
+
+
+def test_unbeaten_beta_R_must_be_non_negative():
+    with pytest.raises(ValueError, match="unbeaten_beta_R"):
+        GlickoConfig(unbeaten_beta_R=-1.0)
+
+
+def test_unbeaten_cap_matches_must_be_positive():
+    with pytest.raises(ValueError, match="unbeaten_cap_matches"):
+        GlickoConfig(unbeaten_cap_matches=0)
