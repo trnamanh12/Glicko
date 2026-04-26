@@ -106,10 +106,20 @@ class GlickoConfig:
 
     dominance_weighting_enabled: bool = False
     dominance_kappa: float = 0.3
+    dominance_possession_enabled: bool = True
+    dominance_shots_enabled: bool = True
+    dominance_sot_enabled: bool = True
+    dominance_corners_enabled: bool = True
+    dominance_possession_weight: float = 0.5
+    dominance_shots_weight: float = 0.25
+    dominance_sot_weight: float = 0.35
+    dominance_corners_weight: float = 0.15
+    # Legacy aliases kept for older experiment configs; the multi-factor
+    # dominance implementation uses the explicit component weights above.
     dominance_w1: float = 0.5
     dominance_w2: float = 0.35
     dominance_w3: float = 0.15
-    dominance_lucky_possession_threshold: float = 0.45
+    dominance_lucky_possession_threshold: float = 0.43
 
     # --- Structural Shocks ---
     shock_enabled: bool = False
@@ -163,10 +173,41 @@ class GlickoConfig:
             ("inactivity_grace_days", self.inactivity_grace_days),
             ("inactivity_unit_days", self.inactivity_unit_days),
             ("student_t_nu", self.student_t_nu),
+            ("dominance_kappa", self.dominance_kappa),
+            ("dominance_possession_weight", self.dominance_possession_weight),
+            ("dominance_shots_weight", self.dominance_shots_weight),
+            ("dominance_sot_weight", self.dominance_sot_weight),
+            ("dominance_corners_weight", self.dominance_corners_weight),
             ("dominance_lucky_possession_threshold", self.dominance_lucky_possession_threshold),
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
+
+        for name, val in (
+            ("dominance_kappa", self.dominance_kappa),
+            ("dominance_possession_weight", self.dominance_possession_weight),
+            ("dominance_shots_weight", self.dominance_shots_weight),
+            ("dominance_sot_weight", self.dominance_sot_weight),
+            ("dominance_corners_weight", self.dominance_corners_weight),
+        ):
+            if val < 0.0:
+                raise ValueError(f"{name} must be >= 0, got {val!r}")
+
+        if self.dominance_weighting_enabled:
+            active_dominance_weight = 0.0
+            if self.dominance_possession_enabled:
+                active_dominance_weight += float(self.dominance_possession_weight)
+            if self.dominance_shots_enabled:
+                active_dominance_weight += float(self.dominance_shots_weight)
+            if self.dominance_sot_enabled:
+                active_dominance_weight += float(self.dominance_sot_weight)
+            if self.dominance_corners_enabled:
+                active_dominance_weight += float(self.dominance_corners_weight)
+            if active_dominance_weight <= 0.0:
+                raise ValueError(
+                    "dominance_weighting_enabled requires at least one enabled "
+                    "dominance component with a positive weight"
+                )
 
         if not (0.0 < self.dominance_lucky_possession_threshold < 0.5):
             raise ValueError(
