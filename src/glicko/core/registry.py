@@ -48,8 +48,8 @@ class EntityRegistry:
             if self.config.fifa_prior_enabled and self.fifa_lookup:
                 overall = self.fifa_lookup.get_overall_rating(entity_id, match_date)
                 if overall is not None:
-                    # R_init = F_center + gamma * (FIFA - 67)
-                    r = self.config.fifa_F_center + self.config.fifa_gamma * (overall - 67)
+                    # R_init = F_center + gamma * (FIFA - 60)
+                    r = self.config.fifa_F_center + self.config.fifa_gamma * (overall - 60)
                     rd = self.config.fifa_initial_RD
 
             # Extension 7: Age-based volatility

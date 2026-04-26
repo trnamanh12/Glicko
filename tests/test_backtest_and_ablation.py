@@ -128,6 +128,22 @@ def _market_matches_df() -> pd.DataFrame:
     )
 
 
+def _stacking_matches_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "match_id": [1, 2, 3],
+            "date": ["2020-01-01", "2020-01-08", "2020-01-15"],
+            "season": ["2019/2020"] * 3,
+            "stage": [1, 2, 3],
+            "home_team_id": [1, 2, 1],
+            "away_team_id": [2, 1, 2],
+            "home_goals": [1, 0, 2],
+            "away_goals": [0, 0, 1],
+            "S_home": [1.0, 0.5, 1.0],
+        }
+    )
+
+
 def _mov_dominance_matches_df() -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -174,6 +190,54 @@ def test_run_backtest_returns_expected_keys_and_lengths_glicko2():
     pred = res["predictions"]
     assert len(pred) == 2
     assert set(["match_id", "home_E", "S_home", "period_index", "brier_loss", "brier_loss_scalar"]).issubset(pred.columns)
+
+
+def test_stacking_extension_is_period_frozen_and_reports_raw_metrics():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        stacking_enabled=True,
+        stacking_min_matches=1,
+        stacking_model="ridge",
+    )
+
+    res = run_backtest(_stacking_matches_df(), cfg, return_predictions=True)
+    pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert set(["home_E_base_scalar", "home_E_scalar", "stacking_n_fit", "brier_loss_raw_scalar"]).issubset(pred.columns)
+    assert pd.isna(pred.loc[0, "stacking_n_fit"])
+    assert float(pred.loc[1, "stacking_n_fit"]) == pytest.approx(1.0)
+    assert float(pred.loc[2, "stacking_n_fit"]) == pytest.approx(2.0)
+    assert float(pred.loc[0, "home_E_scalar"]) == pytest.approx(float(pred.loc[0, "home_E_base_scalar"]))
+    assert res["brier_raw_scalar"] == pytest.approx(
+        brier_score_expected(pred["S_home"].to_numpy(), pred["home_E_base_scalar"].to_numpy())
+    )
+    assert res["brier_scalar"] == pytest.approx(
+        brier_score_expected(pred["S_home"].to_numpy(), pred["home_E_scalar"].to_numpy())
+    )
+    assert res["brier"] == pytest.approx(brier_score_expected(pred["S_home"].to_numpy(), pred["home_E"].to_numpy()))
+
+
+def test_stacking_extension_can_feed_the_draw_model():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        stacking_enabled=True,
+        stacking_min_matches=1,
+        stacking_model="ridge",
+        draw_model="ordered_logit",
+        ordered_logit_min_matches=3,
+    )
+
+    res = run_backtest(_draw_model_matches_df(), cfg, return_predictions=True)
+    pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert set(["home_E_base_scalar", "home_E_scalar", "home_win_prob", "draw_prob", "away_win_prob"]).issubset(pred.columns)
+    assert float(pred.loc[0, "home_E_scalar"]) == pytest.approx(float(pred.loc[0, "home_E_base_scalar"]))
+    last = pred.iloc[-1]
+    assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
 
 
 def test_form_extension_affects_later_match_only():
@@ -381,6 +445,25 @@ def test_run_ablation_returns_table_with_baseline_and_delta():
     assert float(baseline_row["delta_vs_baseline"]) == 0.0
 
 
+def test_run_ablation_surfaces_raw_and_stacked_scalar_metrics():
+    base = GlickoConfig(rating_system="glicko2", rating_mode="team", period_mode="per_match")
+    variants = {
+        "stacking": GlickoConfig(
+            rating_system="glicko2",
+            rating_mode="team",
+            period_mode="per_match",
+            stacking_enabled=True,
+            stacking_min_matches=1,
+            stacking_model="ridge",
+        ),
+    }
+    tab = run_ablation(_stacking_matches_df(), base, variants, include_baseline=True)
+
+    assert set(["brier_raw_scalar", "delta_raw_scalar_vs_baseline", "delta_stacked_vs_raw_scalar"]).issubset(tab.columns)
+    variant_row = tab.loc[tab["name"] == "stacking"].iloc[0]
+    assert int(variant_row["n_predictions"]) == 3
+
+
 def test_ordered_logit_draw_model_exports_probabilities_and_metrics():
     cfg = GlickoConfig(
         rating_system="glicko2",
@@ -422,6 +505,90 @@ def test_ordered_logit_draw_model_supports_student_t_scalar_link():
     assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
     assert "multiclass_log_loss" in res
     assert "rps" in res
+
+
+def test_davidson_draw_model_exports_probabilities_and_metrics():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        draw_model="davidson",
+        ordered_logit_min_matches=3,
+    )
+    res = run_backtest(_draw_model_matches_df(), cfg, return_predictions=True)
+    pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert set(["home_E_scalar", "home_win_prob", "draw_prob", "away_win_prob", "davidson_n_fit", "log_loss_1x2", "rps_loss"]).issubset(pred.columns)
+    assert int(res["n_1x2_predictions"]) == 1
+    last = pred.iloc[-1]
+    assert float(last["home_win_prob"]) + float(last["draw_prob"]) + float(last["away_win_prob"]) == pytest.approx(1.0)
+    assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
+    assert res["brier"] == pytest.approx(brier_score_expected(pred["S_home"].to_numpy(), pred["home_E"].to_numpy()))
+    assert res["brier_scalar"] == pytest.approx(brier_score_expected(pred["S_home"].to_numpy(), pred["home_E_scalar"].to_numpy()))
+    assert "multiclass_log_loss" in res
+    assert "rps" in res
+
+
+def test_davidson_draw_model_supports_student_t_scalar_link():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        draw_model="davidson",
+        ordered_logit_min_matches=3,
+        link_function="student_t",
+        student_t_nu=7.0,
+    )
+    res = run_backtest(_draw_model_matches_df(), cfg, return_predictions=True)
+    pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert int(res["n_1x2_predictions"]) == 1
+    last = pred.iloc[-1]
+    assert float(last["home_win_prob"]) + float(last["draw_prob"]) + float(last["away_win_prob"]) == pytest.approx(1.0)
+    assert float(last["home_E"]) == pytest.approx(float(last["home_win_prob"]) + 0.5 * float(last["draw_prob"]))
+    assert "multiclass_log_loss" in res
+    assert "rps" in res
+
+
+def test_davidson_draw_model_falls_back_when_outcome_support_is_insufficient():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        draw_model="davidson",
+        ordered_logit_min_matches=1,
+    )
+    res = run_backtest(_tiny_matches_df(), cfg, return_predictions=True)
+    pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert int(res["n_1x2_predictions"]) == 0
+    assert pred["home_win_prob"].isna().all()
+    assert pred["draw_prob"].isna().all()
+    assert pred["away_win_prob"].isna().all()
+    assert pred["home_E"].equals(pred["home_E_scalar"])
+
+
+def test_davidson_draw_model_falls_back_when_fit_fails(monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("glicko.eval.backtest.fit_davidson", _boom)
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        draw_model="davidson",
+        ordered_logit_min_matches=3,
+    )
+    res = run_backtest(_draw_model_matches_df(), cfg, return_predictions=True)
+    pred = res["predictions"].sort_values(["match_id"], kind="mergesort").reset_index(drop=True)
+
+    assert int(res["n_1x2_predictions"]) == 0
+    last = pred.iloc[-1]
+    assert pd.isna(last["home_win_prob"])
+    assert pd.isna(last["draw_prob"])
+    assert pd.isna(last["away_win_prob"])
+    assert float(last["home_E"]) == pytest.approx(float(last["home_E_scalar"]))
 
 
 def test_market_benchmark_metrics_match_manual_calculations():

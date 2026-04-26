@@ -16,11 +16,18 @@ from glicko.eval.backtest import run_backtest
 
 
 def _ablation_row(name: str, res: dict[str, Any], cfg: GlickoConfig, *, base_brier: float) -> dict[str, Any]:
+    brier = float(res["brier"])
+    brier_scalar = float(res.get("brier_scalar", brier))
+    brier_raw_scalar = float(res.get("brier_raw_scalar", brier_scalar))
     return {
         "name": name,
-        "brier": float(res["brier"]),
-        "brier_scalar": float(res.get("brier_scalar", res["brier"])),
-        "delta_vs_baseline": float(res["brier"]) - float(base_brier),
+        "brier": brier,
+        "brier_scalar": brier_scalar,
+        "brier_raw_scalar": brier_raw_scalar,
+        "delta_vs_baseline": brier - float(base_brier),
+        "delta_scalar_vs_baseline": brier_scalar - float(base_brier),
+        "delta_raw_scalar_vs_baseline": brier_raw_scalar - float(base_brier),
+        "delta_stacked_vs_raw_scalar": brier_scalar - brier_raw_scalar,
         "n_predictions": int(res["n_predictions"]),
         "n_1x2_predictions": int(res.get("n_1x2_predictions", 0)),
         "multiclass_log_loss": float(res.get("multiclass_log_loss", float("nan"))),

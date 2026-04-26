@@ -28,6 +28,26 @@ def test_ordered_logit_rolling_requires_window_periods():
         GlickoConfig(draw_model="ordered_logit", ordered_logit_refit_mode="rolling")
 
 
+def test_stacking_rolling_requires_window_periods():
+    with pytest.raises(ValueError, match="stacking_window_periods"):
+        GlickoConfig(stacking_enabled=True, stacking_refit_mode="rolling")
+
+
+def test_stacking_model_must_be_known_value():
+    with pytest.raises(ValueError, match="stacking_model must be one of"):
+        GlickoConfig(stacking_model="unknown")  # type: ignore[arg-type]
+
+
+def test_stacking_l1_ratio_must_be_in_unit_interval():
+    with pytest.raises(ValueError, match="stacking_l1_ratio"):
+        GlickoConfig(stacking_l1_ratio=1.5)
+
+
+def test_stacking_max_iter_must_be_positive():
+    with pytest.raises(ValueError, match="stacking_max_iter"):
+        GlickoConfig(stacking_max_iter=0)
+
+
 def test_draw_model_must_be_known_value():
     with pytest.raises(ValueError, match="draw_model must be one of"):
         GlickoConfig(draw_model="unknown")  # type: ignore[arg-type]

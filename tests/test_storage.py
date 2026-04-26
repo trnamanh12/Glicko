@@ -38,6 +38,9 @@ def test_write_predictions_requires_schema_and_writes(tmp_path):
             "home_team_id": [10, 20],
             "away_team_id": [11, 21],
             "home_E": [0.51, 0.49],
+            "home_E_base_scalar": [0.52, 0.50],
+            "home_E_scalar": [0.50, 0.48],
+            "stacking_n_fit": [float("nan"), 2.0],
             "S_home": [1.0, 0.0],
             "period_index": [0, 1],
         }
@@ -57,6 +60,8 @@ def test_write_predictions_requires_schema_and_writes(tmp_path):
         "away_team_id",
         "home_E",
     ]
+    assert set(["home_E_base_scalar", "home_E_scalar", "stacking_n_fit"]).issubset(df.columns)
+    assert df.columns.get_loc("home_E_base_scalar") < df.columns.get_loc("home_E_scalar")
 
 
 def test_write_ratings_history_parquet_roundtrip(tmp_path):

@@ -1,7 +1,7 @@
-"""Ordered-logit draw model helpers.
+"""Draw-model helpers.
 
-This module implements a prediction-time-only 1X2 calibration layer on top of
-the scalar `home_E` predictor already produced by the rating system.
+This module implements prediction-time-only 1X2 layers on top of the scalar
+`home_E` predictor already produced by the rating system.
 """
 
 from __future__ import annotations
@@ -23,7 +23,16 @@ class OrderedLogitParams:
     theta1: float
     theta2: float
     beta: float
-    n_fit: int 
+    n_fit: int
+
+
+@dataclass(frozen=True, slots=True)
+class DavidsonParams:
+    """Fitted Davidson paired-comparison parameters."""
+
+    beta: float
+    nu: float
+    n_fit: int
 
 
 def clip_prob(p: np.ndarray | float, *, eps: float = MIN_PROB) -> np.ndarray | float:
@@ -65,6 +74,33 @@ def ordered_logit_probs(
     return (p_home, p_draw, p_away)
 
 
+def davidson_probs(
+    eta: np.ndarray | float,
+    nu: float,
+) -> tuple[np.ndarray | float, np.ndarray | float, np.ndarray | float]:
+    """Return (p_home, p_draw, p_away) from Davidson parameters."""
+    eta_arr = np.asarray(eta, dtype=float)
+    log_nu = math.log(max(float(nu), MIN_PROB))
+
+    log_score_away = np.zeros_like(eta_arr, dtype=float)
+    log_score_draw = float(math.log(2.0)) + log_nu + 0.5 * eta_arr
+    log_score_home = eta_arr
+
+    max_score = np.maximum.reduce([log_score_away, log_score_draw, log_score_home])
+    score_away = np.exp(log_score_away - max_score)
+    score_draw = np.exp(log_score_draw - max_score)
+    score_home = np.exp(log_score_home - max_score)
+    total = score_home + score_draw + score_away
+    total = np.where(total > 0.0, total, 1.0)
+
+    p_home = score_home / total
+    p_draw = score_draw / total
+    p_away = score_away / total
+    if np.isscalar(eta):
+        return (float(p_home), float(p_draw), float(p_away))
+    return (p_home, p_draw, p_away)
+
+
 def predict_ordered_logit_from_home_E(
     home_E_scalar: np.ndarray | float,
     params: OrderedLogitParams,
@@ -75,6 +111,18 @@ def predict_ordered_logit_from_home_E(
     eta_base = logit_home_E_scalar(home_E_scalar, eps=eps)
     eta = float(params.beta) * np.asarray(eta_base, dtype=float)
     return ordered_logit_probs(eta, params.theta1, params.theta2)
+
+
+def predict_davidson_from_home_E(
+    home_E_scalar: np.ndarray | float,
+    params: DavidsonParams,
+    *,
+    eps: float = MIN_PROB,
+) -> tuple[np.ndarray | float, np.ndarray | float, np.ndarray | float]:
+    """Predict 1X2 probabilities from scalar expected score and Davidson params."""
+    eta_base = logit_home_E_scalar(home_E_scalar, eps=eps)
+    eta = float(params.beta) * np.asarray(eta_base, dtype=float)
+    return davidson_probs(eta, params.nu)
 
 
 def outcome_to_ordinal(S_home: np.ndarray | float) -> np.ndarray | int:
@@ -107,6 +155,21 @@ def _pack_params(init: OrderedLogitParams) -> tuple[float, float, float]:
     center = (float(init.theta1) + float(init.theta2)) / 2.0
     beta = max(float(init.beta), 1e-6)
     return (math.log(beta), center, math.log(width))
+
+
+def _initial_davidson_params_from_outcomes(y: np.ndarray) -> tuple[float, float]:
+    """Choose a stable Davidson initialization from historical draw rate."""
+    draw_rate = float(np.mean(y == 1))
+    draw_rate = float(np.clip(draw_rate, 1e-3, 0.95))
+    beta = 1.0
+    nu = draw_rate / max(1.0 - draw_rate, 1e-6)
+    return (math.log(beta), math.log(max(nu, 1e-6)))
+
+
+def _pack_davidson_params(init: DavidsonParams) -> tuple[float, float]:
+    beta = max(float(init.beta), 1e-6)
+    nu = max(float(init.nu), 1e-6)
+    return (math.log(beta), math.log(nu))
 
 
 def fit_ordered_logit(
@@ -207,6 +270,94 @@ def fit_ordered_logit(
     theta1 = center - width
     theta2 = center + width
     return OrderedLogitParams(theta1=float(theta1), theta2=float(theta2), beta=float(beta), n_fit=int(p.size))
+
+
+def fit_davidson(
+    home_E_scalar: np.ndarray,
+    y: np.ndarray,
+    *,
+    l2: float = 1e-3,
+    initial_params: DavidsonParams | None = None,
+    eps: float = MIN_PROB,
+    max_iter: int = 200,
+) -> DavidsonParams:
+    """Fit Davidson parameters on historical scalar predictions and outcomes."""
+    p = np.asarray(home_E_scalar, dtype=float)
+    y_arr = np.asarray(y, dtype=int)
+    if p.ndim != 1 or y_arr.ndim != 1 or p.shape != y_arr.shape:
+        raise ValueError("home_E_scalar and y must be 1D arrays of the same shape")
+    if p.size == 0:
+        raise ValueError("Cannot fit Davidson model on an empty dataset")
+    if np.any((y_arr < 0) | (y_arr > 2)):
+        raise ValueError("y must contain only ordinal labels 0, 1, 2")
+    if np.unique(y_arr).size < 3:
+        raise ValueError("Davidson fit requires historical examples of away, draw, and home outcomes")
+
+    x = np.asarray(logit_home_E_scalar(p, eps=eps), dtype=float)
+    init = _pack_davidson_params(initial_params) if initial_params is not None else _initial_davidson_params_from_outcomes(y_arr)
+
+    def objective(params_vec: np.ndarray) -> tuple[float, np.ndarray]:
+        log_beta, log_nu = [float(v) for v in params_vec]
+        beta = math.exp(log_beta)
+        nu = math.exp(log_nu)
+        eta = beta * x
+
+        lambda_ratio = np.exp(np.clip(eta, -700.0, 700.0))
+        sqrt_lambda = np.sqrt(lambda_ratio)
+        z = lambda_ratio + 1.0 + 2.0 * nu * sqrt_lambda
+
+        p_away = np.clip(1.0 / z, eps, 1.0)
+        p_draw = np.clip((2.0 * nu * sqrt_lambda) / z, eps, 1.0)
+        p_home = np.clip(lambda_ratio / z, eps, 1.0)
+
+        dz_deta = lambda_ratio + nu * sqrt_lambda
+        a = dz_deta / z
+
+        nll = np.empty_like(x)
+        d_nll_deta = np.zeros_like(x)
+        d_nll_dlog_nu = np.zeros_like(x)
+
+        mask_away = y_arr == 0
+        mask_draw = y_arr == 1
+        mask_home = y_arr == 2
+
+        if np.any(mask_away):
+            nll[mask_away] = -np.log(p_away[mask_away])
+            d_nll_deta[mask_away] = a[mask_away]
+            d_nll_dlog_nu[mask_away] = (2.0 * nu * sqrt_lambda[mask_away]) / z[mask_away]
+
+        if np.any(mask_draw):
+            nll[mask_draw] = -np.log(p_draw[mask_draw])
+            d_nll_deta[mask_draw] = a[mask_draw] - 0.5
+            d_nll_dlog_nu[mask_draw] = (2.0 * nu * sqrt_lambda[mask_draw]) / z[mask_draw] - 1.0
+
+        if np.any(mask_home):
+            nll[mask_home] = -np.log(p_home[mask_home])
+            d_nll_deta[mask_home] = a[mask_home] - 1.0
+            d_nll_dlog_nu[mask_home] = (2.0 * nu * sqrt_lambda[mask_home]) / z[mask_home]
+
+        reg = 0.5 * float(l2) * (log_beta * log_beta + log_nu * log_nu)
+        loss = float(np.sum(nll) + reg)
+
+        grad_log_beta = float(np.sum(d_nll_deta * eta) + float(l2) * log_beta)
+        grad_log_nu = float(np.sum(d_nll_dlog_nu) + float(l2) * log_nu)
+        grad = np.asarray([grad_log_beta, grad_log_nu], dtype=float)
+        return (loss, grad)
+
+    res = minimize(
+        fun=lambda v: objective(v)[0],
+        x0=np.asarray(init, dtype=float),
+        jac=lambda v: objective(v)[1],
+        method="L-BFGS-B",
+        options={"maxiter": int(max_iter)},
+    )
+    if not res.success:
+        raise RuntimeError(f"Davidson fit failed: {res.message}")
+
+    log_beta, log_nu = [float(v) for v in res.x]
+    beta = math.exp(log_beta)
+    nu = math.exp(log_nu)
+    return DavidsonParams(beta=float(beta), nu=float(nu), n_fit=int(p.size))
 
 
 def ranked_probability_score_1x2(

@@ -21,7 +21,7 @@ from glicko.types import EntityState, Game
 def g_rd(rd_j: float, q: float) -> float:
 	"""Glicko-1 g(RD_j) helper.
 
-	Spec (§5.2):
+	Calculates: Spec (§5.2):
 		g(RD_j) = 1 / sqrt(1 + 3*q^2*RD_j^2/pi^2)
 	"""
 	rd_j = float(rd_j)
@@ -31,8 +31,7 @@ def g_rd(rd_j: float, q: float) -> float:
 
 def E_glicko1(R_i: float, R_j: float, RD_j: float, q: float) -> float:
 	"""Glicko-1 expected score for i vs j.
-
-	Spec (§5.2):
+	Calculates: Spec (§5.2):
 		E = 1 / (1 + 10^(-g(RD_j) * (R_i - R_j) / 400))
 	"""
 	R_i = float(R_i)
@@ -87,6 +86,7 @@ def glicko1_period_update(
 	sum_d = 0.0
 	sum_delta = 0.0
 
+	# sum over opponents of: g(RD_j)^2 * E * (1 - E) (weighted by game.weight)
 	for game in games:
 		w = float(game.weight)
 		if w == 0.0:

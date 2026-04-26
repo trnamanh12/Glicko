@@ -10,11 +10,7 @@ EntityKey = tuple[EntityType, int]
 
 @dataclass(slots=True)
 class EntityState:
-    """Rating state for an entity.
-
-    Fields are always present for simplicity; some may be unused depending on
-    `rating_system` (e.g., sigma in Glicko-1).
-    """
+    """Mutable rating state for one entity."""
 
     R: float
     RD: float
@@ -34,13 +30,10 @@ class EntityState:
 
 @dataclass(frozen=True, slots=True)
 class Game:
-    """A single per-entity game term within a rating period.
+    """One opponent term within a rating-period update."""
 
-    Must carry opponent snapshot rating state and the update score term S.
-    """
-
-    opp_key: EntityKey # (e.g., ("team", 42)) mean team with ID 42
-    opp_R: float # Opponent rating
+    opp_key: EntityKey
+    opp_R: float
     opp_RD: float
-    S: float # Score for this entity: 1=win, 0=loss, 0.5=draw
-    weight: float = 1.0 # Weight for this game within the period (default 1.0)
+    S: float
+    weight: float = 1.0

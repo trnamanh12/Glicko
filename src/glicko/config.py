@@ -13,18 +13,12 @@ DrawModel = Literal["none", "ordered_logit", "empirical_gap", "market_gap", "dav
 OrderedLogitRefitMode = Literal["expanding", "rolling"]
 LinkFunction = Literal["logistic", "student_t"]
 MovModel = Literal["logistic", "surprise_adjusted"]
+StackingModel = Literal["ridge", "elastic_net", "gbdt"]
 
 
 @dataclass(frozen=True, slots=True)
 class GlickoConfig:
-    """Single configuration contract for the entire pipeline.
-
-    The intent is to keep config *explicit* and *validated*.
-
-    Notes (spec-aligned):
-    - Home advantage affects predictions only; stored ratings are neutral-venue.
-    - Update-time extensions must not affect prediction-time features.
-    """
+    """Validated configuration contract for the full pipeline."""
 
     # --- high-level modes ---
     rating_system: RatingSystem = "glicko2"
@@ -41,8 +35,7 @@ class GlickoConfig:
     team_home_advantage_k_R: float = 30.0
 
     # --- Glicko-1 ---
-    # q is computed as ln(10)/400 and exposed as a property.
-    c: float | None = None # float | None mean c can be left unset (None) if using Glicko-2, but must be set for Glicko-1. Validation will enforce this.
+    c: float | None = None
     inactivity_mode: InactivityMode = "days_break_aware"
     inactivity_grace_days: float = 7.0
     inactivity_unit_days: float = 7.0
@@ -54,24 +47,22 @@ class GlickoConfig:
     epsilon: float = 1e-6
     max_iter: int = 100
     volatility_fail_policy: VolatilityFailPolicy = "keep_sigma"
-    link_function: LinkFunction = "logistic" # "logistic" or "student_t"
+    link_function: LinkFunction = "logistic"
     student_t_nu: float = 7.0
 
-    # --- V2 toggles (extensions) ---
+    # --- extensions ---
     mov_enabled: bool = False
     mov_model: MovModel = "logistic"
     mov_lambda: float = 0.7
 
-    # --- RQ3: Momentum / form factor (prediction-time only) ---
-    # Form is tracked separately from (R, RD, sigma) and is applied only as a
-    # prediction-time rating shift; it must not affect stored ratings.
+    # --- momentum / form (prediction-time only) ---
     form_enabled: bool = False
     form_rho: float = 0.85
-    form_beta_R: float = 50.0 
+    form_beta_R: float = 50.0
     form_residual_clip: float = 5.0
     form_reset_on_season: bool = True
 
-    # --- Experimental unbeaten-streak covariate (prediction-time only) ---
+    # --- unbeaten streak (prediction-time only) ---
     unbeaten_enabled: bool = False
     unbeaten_beta_R: float = 10.0
     unbeaten_cap_matches: int = 5
@@ -80,10 +71,19 @@ class GlickoConfig:
     draw_model: DrawModel = "none"
     ordered_logit_min_matches: int = 200
     ordered_logit_refit_mode: OrderedLogitRefitMode = "expanding"
-    ordered_logit_window_periods: int | None = None # Only used if ordered_logit_refit_mode == "rolling"; ignored otherwise. Must be > ordered_logit_min_matches if provided.
+    ordered_logit_window_periods: int | None = None
     ordered_logit_l2: float = 1e-3
 
-    market_benchmark_enabled: bool = False 
+    stacking_enabled: bool = False
+    stacking_model: StackingModel = "ridge"
+    stacking_min_matches: int = 200
+    stacking_refit_mode: OrderedLogitRefitMode = "expanding"
+    stacking_window_periods: int | None = None
+    stacking_l2: float = 1e-3
+    stacking_l1_ratio: float = 0.5
+    stacking_max_iter: int = 200
+
+    market_benchmark_enabled: bool = False
     market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
 
     fifa_prior_enabled: bool = False
@@ -101,7 +101,7 @@ class GlickoConfig:
     sigma_age_adj: float = 0.02
     age_pivot: float = 24.0
 
-    tactical_covariate_enabled: bool = False 
+    tactical_covariate_enabled: bool = False
     tactical_beta: float = 0.0
 
     dominance_weighting_enabled: bool = False
@@ -127,7 +127,7 @@ class GlickoConfig:
         return math.log(10.0) / 400.0
 
     def validate(self) -> None:
-        """Raise ValueError with a clear message if config is invalid."""
+        """Validate the contract and raise ``ValueError`` on the first failure."""
         if self.rating_system not in ("glicko1", "glicko2"):
             raise ValueError(f"rating_system must be 'glicko1' or 'glicko2', got {self.rating_system!r}")
 
@@ -163,15 +163,11 @@ class GlickoConfig:
             ("inactivity_grace_days", self.inactivity_grace_days),
             ("inactivity_unit_days", self.inactivity_unit_days),
             ("student_t_nu", self.student_t_nu),
+            ("dominance_lucky_possession_threshold", self.dominance_lucky_possession_threshold),
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
 
-        if not math.isfinite(self.dominance_lucky_possession_threshold):
-            raise ValueError(
-                "dominance_lucky_possession_threshold must be finite, "
-                f"got {self.dominance_lucky_possession_threshold!r}"
-            )
         if not (0.0 < self.dominance_lucky_possession_threshold < 0.5):
             raise ValueError(
                 "dominance_lucky_possession_threshold must be in (0, 0.5), "
@@ -204,7 +200,7 @@ class GlickoConfig:
                 f"got {self.team_home_advantage_k_R!r}"
             )
 
-        # Glicko-1 requirements
+        # Glicko-1 checks
         if self.rating_system == "glicko1":
             if self.c is None:
                 raise ValueError("Glicko-1 requires c (RD inflation constant) to be set")
@@ -213,7 +209,7 @@ class GlickoConfig:
             if self.link_function != "logistic":
                 raise ValueError("link_function='student_t' is supported only with rating_system='glicko2'")
 
-        # Glicko-2 requirements
+        # Glicko-2 checks
         if self.rating_system == "glicko2":
             if self.scale <= 0 or not math.isfinite(self.scale):
                 raise ValueError(f"scale must be finite and > 0, got {self.scale!r}")
@@ -230,12 +226,11 @@ class GlickoConfig:
                     f"volatility_fail_policy must be 'raise'|'keep_sigma', got {self.volatility_fail_policy!r}"
                 )
 
-        # Extension validation
         if self.mov_enabled:
             if self.mov_lambda <= 0 or not math.isfinite(self.mov_lambda):
                 raise ValueError(f"mov_lambda must be finite and > 0, got {self.mov_lambda!r}")
 
-        # Momentum / form factor validation
+        # Momentum / form checks
         for name, val in (
             ("form_rho", self.form_rho),
             ("form_beta_R", self.form_beta_R),
@@ -290,6 +285,38 @@ class GlickoConfig:
             raise ValueError(
                 "ordered_logit_window_periods must be > 0 when provided, "
                 f"got {self.ordered_logit_window_periods!r}"
+            )
+
+        if self.stacking_model not in ("ridge", "elastic_net", "gbdt"):
+            raise ValueError(
+                "stacking_model must be one of 'ridge'|'elastic_net'|'gbdt', "
+                f"got {self.stacking_model!r}"
+            )
+        if self.stacking_min_matches <= 0:
+            raise ValueError(f"stacking_min_matches must be > 0, got {self.stacking_min_matches!r}")
+        if not math.isfinite(self.stacking_l2) or self.stacking_l2 < 0.0:
+            raise ValueError(f"stacking_l2 must be finite and >= 0, got {self.stacking_l2!r}")
+        if not math.isfinite(self.stacking_l1_ratio) or not (0.0 <= self.stacking_l1_ratio <= 1.0):
+            raise ValueError(
+                f"stacking_l1_ratio must be finite and in [0, 1], got {self.stacking_l1_ratio!r}"
+            )
+        if self.stacking_max_iter <= 0:
+            raise ValueError(f"stacking_max_iter must be > 0, got {self.stacking_max_iter!r}")
+        if self.stacking_refit_mode not in ("expanding", "rolling"):
+            raise ValueError(
+                "stacking_refit_mode must be 'expanding'|'rolling', "
+                f"got {self.stacking_refit_mode!r}"
+            )
+        if self.stacking_refit_mode == "rolling":
+            if self.stacking_window_periods is None or self.stacking_window_periods <= 0:
+                raise ValueError(
+                    "stacking_window_periods must be a positive integer when "
+                    "stacking_refit_mode == 'rolling'"
+                )
+        elif self.stacking_window_periods is not None and self.stacking_window_periods <= 0:
+            raise ValueError(
+                "stacking_window_periods must be > 0 when provided, "
+                f"got {self.stacking_window_periods!r}"
             )
 
         if self.market_benchmark_enabled:

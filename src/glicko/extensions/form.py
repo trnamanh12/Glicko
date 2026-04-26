@@ -61,12 +61,15 @@ class FormTracker:
     _state: dict[EntityKey, float] = field(default_factory=dict)
 
     def reset_all(self) -> None:
+        """Reset all form values to zero."""
         self._state.clear()
 
     def get(self, key: EntityKey) -> float:
+        """Get form value for an entity, defaulting to zero."""
         return float(self._state.get(key, 0.0))
 
     def set(self, key: EntityKey, value: float) -> None:
+        """Set form value for an entity."""
         self._state[key] = float(value)
 
     def snapshot(self) -> "FormTracker":
@@ -83,7 +86,8 @@ class FormTracker:
         Because S_away = 1 - S_home and E_away = 1 - E_home, the away residual is
         -r*_home under the same variance proxy.
         """
-        r = float(r_star_home) # r_star_home is the standardized residual for the home team; the away team gets -r_star_home
+        r = float(r_star_home) 
+        # r_star_home is the standardized residual for the home team; the away team gets -r_star_home
         # Defensive clipping (also performed by standardized_residual, but keep robust
         # if callers supply a raw value).
         c = float(self.residual_clip) 
