@@ -20,6 +20,9 @@ dev = [
   "pytest>=7.4",
   "py>=1.11",
 ]
+ml = [
+  "scikit-learn>=1.4",
+]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -5,6 +5,15 @@ __pycache__/
 *.pyc
 .env
 .DS_Store
-dataset/
-*.md
+# dataset/
+# *.md
 *.ipynb
+output/
+docs/
+merge_complementary_match_stats.py
+complementary.py
+test_complementary_merge.py
+soccer_forecast_pipeline.py
+.pytest_cache/
+scripts/
+scratch/
