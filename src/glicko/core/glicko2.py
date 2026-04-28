@@ -1,11 +1,4 @@
 """Glicko-2 rating engine (spec-aligned).
-
-Implements `Specification.md` §6.
-
-This module is intentionally pure:
-- It does not manage rating periods or chronology.
-- It does not mutate registry state.
-
 Callers are responsible for:
 - Snapshot semantics (compute all game lists from pre-period ratings).
 - Applying updates simultaneously to all entities.

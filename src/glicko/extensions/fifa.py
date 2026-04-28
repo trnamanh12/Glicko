@@ -1,7 +1,5 @@
 """Extension: FIFA-informed player priors.
 
-Implementation plan: `implementationplan.md` §13.3.
-
 This module provides an efficient **as-of** lookup:
 for a (player_id, match_date) return the most recent overall_rating on or
 before match_date.

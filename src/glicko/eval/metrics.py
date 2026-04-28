@@ -1,9 +1,6 @@
-"""Evaluation metrics.
+"""Evaluation metrics. Spec 10.2
 
-Implements `Specification.md` §10.2 and `implementationplan.md` §11.
-
-Primary required metric:
-- Brier score on expected score E (football outcomes with draws).
+Metrics: brier_score, multiclass_log_loss_1x2, ranked_probability_score
 """
 
 from __future__ import annotations

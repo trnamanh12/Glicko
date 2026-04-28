@@ -1,6 +1,6 @@
 """Extension: dominance weighting (update-time weights only).
 
-Spec §20: Match-dominance weighting.
+Spec 20
 
 This extension assigns an additional confidence weight omega to a match's rating
 update, based on post-match dominance statistics.

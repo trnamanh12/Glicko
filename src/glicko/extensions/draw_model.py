@@ -58,14 +58,15 @@ def ordered_logit_probs(
     theta2: float,
 ) -> tuple[np.ndarray | float, np.ndarray | float, np.ndarray | float]:
     """Return (p_home, p_draw, p_away) from ordered-logit parameters."""
-    eta_arr = np.asarray(eta, dtype=float)
+    eta_arr = np.asarray(eta, dtype=float) # eta is the latent variable representing the expected score on the log-odds scale, and theta1 and theta2 are the thresholds that determine the probabilities of the three outcomes. The ordered logit model assumes that as eta increases, the probability of a home win increases, while the probabilities of a draw and away win decrease.
     s1 = expit(float(theta1) - eta_arr)  # calculates the probability of an away win
     s2 = expit(float(theta2) - eta_arr) 
     p_away = s1
     p_draw = np.maximum(s2 - s1, 0.0)
     p_home = np.maximum(1.0 - s2, 0.0)
     total = p_home + p_draw + p_away
-    total = np.where(total > 0.0, total, 1.0)
+    total = np.where(total > 0.0, total, 1.0) # total probability mass, with a safeguard against division by zero
+    # total is the sum of the unnormalized probabilities for home win, draw, and away win. In a well-behaved model, this should always be positive, but we include a safeguard to set it to 1.0 if it is zero or negative to avoid division by zero in the next step.
     p_home = p_home / total
     p_draw = p_draw / total
     p_away = p_away / total

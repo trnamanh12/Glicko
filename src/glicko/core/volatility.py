@@ -1,8 +1,4 @@
 """Glicko-2 volatility solver (Illinois / regula falsi).
-
-Implements the canonical Glicko-2 volatility update (spec §6.6).
-
-This module is pure and does not mutate any state.
 """
 
 from __future__ import annotations

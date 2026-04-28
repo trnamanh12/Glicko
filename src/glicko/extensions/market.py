@@ -1,6 +1,6 @@
 """Extension: betting market benchmark.
 
-Spec: `Specification.md` V2 (market benchmark) and `implementationplan.md` §13.2.
+Spec 20: market benchmark
 
 This is a **prediction-time benchmark** only; it must not affect rating updates.
 

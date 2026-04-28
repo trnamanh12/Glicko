@@ -1,6 +1,6 @@
 """Rolling-origin backtest.
 
-Implements spec-aligned rolling-origin backtest:
+rolling-origin backtest:
 
 - Deterministic chronology via periodization + stable sorting.
 - Predict using pre-period snapshot (incl. inactivity uncertainty growth).
@@ -414,6 +414,8 @@ def run_backtest(
 	*,
 	output_dir: str | Path | None = None,
 	return_predictions: bool = False,
+	return_current_ratings: bool = False,
+	return_tracker_state: bool = False,
 	include_historical_ratings: bool = False,
 	team_attributes_csv: str | None = None,
 	player_csv: str | None = None,
@@ -440,6 +442,11 @@ def run_backtest(
 		config: validated configuration
 		output_dir: if provided, write `predictions.csv` and `current_ratings.csv`
 		return_predictions: include predictions dataframe in the return dict
+		return_current_ratings: include a snapshot of all entity states and draw
+		    model history in the return dict (for downstream simulation)
+		return_tracker_state: include snapshots of all prediction-time trackers
+		    (form, unbeaten, team home advantage) and period metadata in the
+		    return dict, enabling live simulation to resume from this checkpoint
 		team_attributes_csv: path to Team_Attributes.csv for tactical lookup
 		player_csv: path to Player.csv for age lookup
 		player_attributes_csv: path to Player_Attributes.csv for FIFA lookup
@@ -1238,6 +1245,23 @@ def run_backtest(
 		result["market_calibration_expected_score"] = market_calibration_expected_score
 	if return_predictions:
 		result["predictions"] = pred_df
+	if return_current_ratings:
+		# Return a snapshot of all entity states for downstream simulation.
+		result["current_ratings_snapshot"] = {
+			key: registry.get(key).copy()
+			for key in registry.keys()
+			if registry.get(key) is not None
+		}
+		# Include draw model state so simulation can do one final fit.
+		result["draw_history"] = list(draw_history)
+		result["draw_model_params"] = draw_model_params
+	if return_tracker_state:
+		# Return snapshots of all mutable tracker state for live simulation.
+		result["form_tracker"] = form_tracker.snapshot() if form_tracker is not None else None
+		result["unbeaten_tracker"] = unbeaten_tracker.snapshot() if unbeaten_tracker is not None else None
+		result["team_home_tracker"] = team_home_tracker.snapshot() if team_home_tracker is not None else None
+		result["last_period_index"] = int(periods[-1]) if periods else 0
+		result["last_season"] = last_season
 	if team_home_advantages_df is not None:
 		result["team_home_advantages"] = team_home_advantages_df
 	if historical_ratings_df is not None:

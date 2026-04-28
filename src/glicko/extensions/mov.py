@@ -1,6 +1,6 @@
 """Extension: margin-of-victory (MOV) update score mapping.
 
-Spec: `Specification.md` V2 §15.
+Spec 15
 
 This extension affects **rating updates only** (post-match). Evaluation should
 still use the discrete outcome S ∈ {0, 0.5, 1}.

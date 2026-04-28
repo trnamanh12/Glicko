@@ -1,7 +1,5 @@
 """Extension: age-based volatility / RD adjustments.
 
-Implementation plan: `implementationplan.md` §13.5.
-
 This module provides:
 - Lookups for player birthdays.
 - Utility functions to compute age.

@@ -1,6 +1,5 @@
-"""Extension: position-weighted player contributions.
+"""Extension: poposition-weighted player contributions.
 
-Implementation plan: `implementationplan.md` §13.4.
 
 This module provides utilities for player-mode game weighting.
 

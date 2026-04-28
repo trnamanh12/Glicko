@@ -1,10 +1,4 @@
-"""Glicko-1 rating engine (spec-aligned).
-
-Implements `Specification.md` §5 and `implementationplan.md` §6.
-
-This module is intentionally small and pure:
-- It does not manage chronology or rating periods.
-- It does not mutate registry state.
+"""Glicko-1 rating engine (spec-aligned)
 
 Callers (e.g., an orchestrator) are responsible for:
 - Applying RD inflation for inactivity before period updates.

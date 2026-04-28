@@ -43,7 +43,7 @@ class GlickoConfig:
     # --- Glicko-2 ---
     scale: float = 173.7178
     initial_sigma: float = 0.06
-    tau: float = 0.5
+    tau: float = 0.5 # volatility constraint parameter
     epsilon: float = 1e-6
     max_iter: int = 100
     volatility_fail_policy: VolatilityFailPolicy = "keep_sigma"
@@ -119,7 +119,7 @@ class GlickoConfig:
     dominance_w1: float = 0.5
     dominance_w2: float = 0.35
     dominance_w3: float = 0.15
-    dominance_lucky_possession_threshold: float = 0.43
+    dominance_lucky_possession_threshold: float = 0.461
 
     # --- Structural Shocks ---
     shock_enabled: bool = False

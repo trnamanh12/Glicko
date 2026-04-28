@@ -1,6 +1,5 @@
 """Extension: tactical covariate (prediction-time only).
 
-Implementation plan: `implementationplan.md` §13.6.
 
 This extension is intentionally conservative:
 - It provides an as-of lookup for team attribute rows.
