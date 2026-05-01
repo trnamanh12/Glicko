@@ -52,6 +52,7 @@ def run_ablation(
     team_attributes_csv: str | None = None,
     player_csv: str | None = None,
     player_attributes_csv: str | None = None,
+    eval_seasons: set[str] | None = None,
 ) -> pd.DataFrame:
     """Run an ablation suite.
 
@@ -63,6 +64,7 @@ def run_ablation(
         team_attributes_csv: path to Team_Attributes.csv (forwarded to backtest)
         player_csv: path to Player.csv (forwarded to backtest)
         player_attributes_csv: path to Player_Attributes.csv (forwarded to backtest)
+        eval_seasons: optional subset of seasons to compute metrics on (excluding burn-in)
 
     Returns:
         DataFrame with columns including:
@@ -75,6 +77,8 @@ def run_ablation(
         backtest_kwargs["player_csv"] = player_csv
     if player_attributes_csv is not None:
         backtest_kwargs["player_attributes_csv"] = player_attributes_csv
+    if eval_seasons is not None:
+        backtest_kwargs["eval_seasons"] = eval_seasons
 
     rows: list[dict[str, Any]] = []
 

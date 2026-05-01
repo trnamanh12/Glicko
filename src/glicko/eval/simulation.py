@@ -385,6 +385,8 @@ def run_season_simulation(
             logger.warning("Failed to load team names from %s: %s", team_csv, exc)
 
     # ---- Split data --------------------------------------------------------
+    # [Step 1] Partition the season data into matches already played (prefix)
+    # and fixtures remaining to be simulated (remaining).
     df = matches_df.copy()
     df["season"] = df["season"].astype(str)
     df["stage"] = df["stage"].astype(int)
@@ -408,6 +410,8 @@ def run_season_simulation(
     )
 
     # ---- Train ratings on prefix -------------------------------------------
+    # [Step 2] Run a historical backtest through the prefix matches.
+    # This establishes the baseline ratings for all teams at the cutoff point.
     backtest_result = run_backtest(
         prefix_df,
         config,
@@ -423,6 +427,8 @@ def run_season_simulation(
     existing_draw_params = backtest_result.get("draw_model_params")
 
     # ---- Fit final draw model on complete prefix ---------------------------
+    # [Step 3] Fit the 1X2 draw probability model (Ordered Logit or Davidson) 
+    # using the empirical match outcomes and rating differences observed in the prefix.
     draw_params = _fit_final_draw_model(draw_history, config, existing_draw_params)
     logger.info(
         "Final draw model fitted on %d matches (%s).",
@@ -430,6 +436,8 @@ def run_season_simulation(
     )
 
     # ---- Compute start points from prefix season matches -------------------
+    # [Step 4] Calculate the actual standings and points accumulated up to the cutoff.
+    # These act as the starting points for the simulation.
     prefix_season_standings = build_actual_standings(
         prefix_df, season, max_stage=after_stage, team_names=team_names,
     )
@@ -443,11 +451,15 @@ def run_season_simulation(
         )
 
     # ---- Compute frozen 1X2 probabilities ----------------------------------
+    # [Step 5] Since this is frozen mode, compute the win/draw/loss probabilities 
+    # for all remaining fixtures statically, using the cutoff-stage ratings.
     fixture_probs_df = _compute_fixture_probs(
         remaining_df, ratings, config, draw_params,
     )
 
     # ---- Monte Carlo simulation --------------------------------------------
+    # [Step 6] Execute the Monte Carlo loop. Since probabilities are static, we 
+    # can vectorize the simulation and sample n_simulations season completions.
     probs_arr = fixture_probs_df[["home_win_prob", "draw_prob", "away_win_prob"]].to_numpy(dtype=float)
     home_ids = fixture_probs_df["home_team_id"].to_numpy(dtype=int)
     away_ids = fixture_probs_df["away_team_id"].to_numpy(dtype=int)
@@ -467,6 +479,8 @@ def run_season_simulation(
             sim_points[sim, team_idx[tid]] = total_pts.get(tid, start_points.get(tid, 0))
 
     # ---- Aggregate simulation results --------------------------------------
+    # [Step 7] Aggregate the simulated season points to calculate summary statistics
+    # such as mean points, confidence intervals, and probabilities of top 4/relegation.
     sim_points_float = sim_points.astype(float)
     mean_pts = sim_points_float.mean(axis=0)
     std_pts = sim_points_float.std(axis=0)
@@ -674,10 +688,13 @@ def _simulate_one_run_live(
     Returns:
         Final accumulated points per team_id.
     """
+    # Track points accumulated within this specific simulation run
     points = dict(start_points)
 
+    # [Live Sim Step 1] Process the remaining schedule chronologically, period-by-period
     for period_idx, period_df in remaining_periods:
-        # Optionally refit draw model at the start of each period.
+        # [Live Sim Step 1a] Periodically refit the draw model with the latest 
+        # (simulated) match history to allow draw baselines to drift naturally.
         if refit_draw_model and draw_history:
             draw_model_params = _fit_draw_model_for_period(
                 draw_history,
@@ -700,7 +717,8 @@ def _simulate_one_run_live(
                         last_active_date=_as_match_date(row["date"]),
                     )
 
-        # Build effective snapshot (with inactivity growth).
+        # [Live Sim Step 1b] Compute the effective ratings (inflating variance for inactivity)
+        # before making any predictions for this period's fixtures.
         eff_snapshot: dict[EntityKey, EntityState] = {
             k: _effective_state_for_period(
                 v, config=config,
@@ -709,7 +727,8 @@ def _simulate_one_run_live(
             for k, v in ratings.items()
         }
 
-        # Snapshot trackers for within-period predictions.
+        # [Live Sim Step 1c] Snapshot trackers (form, streaks, etc.) so that all matches 
+        # played within this same period share the exact same starting context.
         pred_form = form_tracker.snapshot() if form_tracker is not None else None
         pred_unbeaten = unbeaten_tracker.snapshot() if unbeaten_tracker is not None else None
         pred_team_home = team_home_tracker.snapshot() if team_home_tracker is not None else None
@@ -721,6 +740,7 @@ def _simulate_one_run_live(
         n_matches = len(period_df)
         u_arr = rng.random(n_matches)
 
+        # [Live Sim Step 2] Sample outcomes for every match in this period
         for match_i, (_, row) in enumerate(period_df.iterrows()):
             h_key: EntityKey = ("team", int(row["home_team_id"]))
             a_key: EntityKey = ("team", int(row["away_team_id"]))
@@ -729,6 +749,7 @@ def _simulate_one_run_live(
             a_eff = eff_snapshot[a_key]
 
             # --- Prediction-time covariates ---
+            # [Live Sim Step 2a] Calculate contextual shifts in expected strength based on tracking extensions
             tactical_delta_R = 0.0
             if config.tactical_covariate_enabled and tactical_lookup is not None:
                 tactical_delta_R = tactical_rating_shift_R(
@@ -780,11 +801,12 @@ def _simulate_one_run_live(
             else:
                 pH, pD, pA = predict_davidson_from_home_E(home_E_scalar, draw_model_params)
 
-            # Sample outcome.
+            # [Live Sim Step 2b] Stochastically sample a concrete discrete outcome 
+            # (Win, Draw, or Loss) from the predicted probability distribution.
             S_home = _sample_discrete_S(float(pH), float(pD), float(u_arr[match_i]))
             S_away = 1.0 - S_home
 
-            # Accumulate points.
+            # [Live Sim Step 2c] Award league points based on the sampled outcome.
             h_id = int(row["home_team_id"])
             a_id = int(row["away_team_id"])
             if S_home == 1.0:
@@ -807,7 +829,8 @@ def _simulate_one_run_live(
             activity_date_by_entity[h_key] = match_date_val
             activity_date_by_entity[a_key] = match_date_val
 
-            # Update trackers with sampled outcomes.
+            # [Live Sim Step 2d] Update live trackers using the sampled outcome.
+            # This allows streaks and form to evolve as the simulation progresses.
             if team_home_tracker is not None:
                 team_home_tracker.update_from_home_result(
                     h_key, S=S_home, E=home_E_base,
@@ -827,6 +850,8 @@ def _simulate_one_run_live(
             ))
 
         # --- Batch update ratings ---
+        # [Live Sim Step 3] Update team ratings using the Glicko formulas based on the sampled matches.
+        # These new ratings will be used for predictions in the next period.
         base_snapshot = {k: v.copy() for k, v in ratings.items()}
         updates: dict[EntityKey, EntityState] = {}
 
@@ -953,6 +978,7 @@ def run_live_season_simulation(
     )
 
     # ---- Train ratings on prefix -------------------------------------------
+    # [Step 1] Run backtest on the prefix to initialize ratings and trackers.
     backtest_result = run_backtest(
         prefix_df,
         config,
@@ -981,6 +1007,7 @@ def run_live_season_simulation(
         tactical_lookup = TacticalLookup(team_attributes_csv)
 
     # ---- Prepare remaining fixtures by period (stage) ----------------------
+    # [Step 2] Group remaining fixtures into consecutive periods (stages).
     remaining_df = remaining_df.sort_values(
         ["stage", "date", "match_id"], kind="mergesort"
     )
@@ -1011,12 +1038,13 @@ def run_live_season_simulation(
         start_points.setdefault(tid, 0)
 
     # ---- Monte Carlo simulation --------------------------------------------
+    # [Step 3] Run the live Monte Carlo loop. Each iteration is an independent future pathway.
     rng = np.random.default_rng(seed)
     sim_points = np.zeros((n_simulations, len(all_teams)), dtype=int)
     team_idx = {tid: i for i, tid in enumerate(all_teams)}
 
     for sim in range(n_simulations):
-        # Deep-copy all mutable state for this run.
+        # [Step 3a] Deep-copy the base ratings and tracker states so each run evolves independently.
         run_ratings = {k: v.copy() for k, v in base_ratings.items()}
         run_draw_history = list(base_draw_history)
         run_draw_params = copy.deepcopy(base_draw_params)
@@ -1024,6 +1052,7 @@ def run_live_season_simulation(
         run_unbeaten = base_unbeaten_tracker.snapshot() if base_unbeaten_tracker is not None else None
         run_team_home = base_team_home_tracker.snapshot() if base_team_home_tracker is not None else None
 
+        # [Step 3b] Execute the full remaining schedule for this simulation run.
         total_pts = _simulate_one_run_live(
             remaining_periods,
             run_ratings,

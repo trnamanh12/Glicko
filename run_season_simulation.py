@@ -39,6 +39,7 @@ DEFAULT_TEAM_CSV = str(Path(__file__).resolve().parent / "dataset" / "Team.csv")
 
 
 def main() -> None:
+    # [Step 1] Setup argparse to read configuration and run parameters from the CLI.
     parser = argparse.ArgumentParser(
         description="Monte Carlo season standings simulation.",
     )
@@ -78,14 +79,15 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    # Build output dir.
+    # [Step 2] Build output directory path. If not provided, generate one based on season and cutoff stage.
     if args.output_dir is None:
         safe_season = str(args.season).replace("/", "_")
         output_dir = Path("output") / "simulations" / f"{safe_season}_after_stage_{args.after_stage}"
     else:
         output_dir = Path(args.output_dir)
 
-    # Build config — only team mode, no prediction-time extensions.
+    # [Step 3] Initialize the Glicko configuration. 
+    # We populate basic settings and conditionally enable prediction-time extensions if in live mode.
     c_value = None
     if args.rating_system == "glicko1":
         import math
@@ -110,6 +112,7 @@ def main() -> None:
         tactical_covariate_enabled=args.tactical,
     )
 
+    # [Step 4] Load the complete historical match data dataset.
     logger.info("Loading matches from %s", args.match_csv)
     matches_df = load_matches_csv(args.match_csv)
 
@@ -119,6 +122,9 @@ def main() -> None:
         mode_label, args.season, args.after_stage, args.n, args.seed,
     )
 
+    # [Step 5] Execute the chosen Monte Carlo simulation engine.
+    # - Live mode simulates match-by-match chronologically, allowing dynamic form/unbeaten tracker updates.
+    # - Frozen mode calculates probabilities at the cutoff once and samples from them statically.
     if args.live:
         result = run_live_season_simulation(
             matches_df,
@@ -144,7 +150,7 @@ def main() -> None:
             team_csv=args.team_csv,
         )
 
-    # Print summary.
+    # [Step 6] Extract results and print out final standings summary and evaluation metrics.
     print(f"\n=== Simulation Summary ({mode_label} mode) ===")
     print(f"Season: {args.season}, cutoff: after stage {args.after_stage}")
     print(f"Simulations: {args.n}, seed: {args.seed}")

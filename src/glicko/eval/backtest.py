@@ -420,6 +420,7 @@ def run_backtest(
 	team_attributes_csv: str | None = None,
 	player_csv: str | None = None,
 	player_attributes_csv: str | None = None,
+	eval_seasons: set[str] | None = None,
 ) -> dict[str, Any]:
 	"""Run a rolling-origin backtest.
 
@@ -1032,6 +1033,9 @@ def run_backtest(
 			draw_history.extend(period_draw_history)
 
 	pred_df = pd.DataFrame(pred_rows)
+	if eval_seasons is not None and len(pred_df) > 0:
+		pred_df = pred_df[pred_df["season"].isin(eval_seasons)].copy()
+
 	if len(pred_df) > 0:
 		# Enforce deterministic output order.
 		pred_df = pred_df.sort_values(["date", "match_id"], kind="mergesort").reset_index(drop=True)
