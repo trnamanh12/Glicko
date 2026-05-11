@@ -709,8 +709,7 @@ def test_surprise_adjusted_mov_anchor_ignores_prediction_time_adjustments(tmp_pa
         form_beta_R=50.0,
         form_residual_clip=5.0,
         team_home_advantage_enabled=True,
-        tactical_covariate_enabled=True,
-        tactical_beta=5.0,
+
         draw_model="ordered_logit",
         ordered_logit_min_matches=3,
     )
@@ -817,3 +816,45 @@ def test_run_ablation_surfaces_1x2_metrics_for_student_t_variants():
     assert set(["n_1x2_predictions", "multiclass_log_loss", "rps", "brier_scalar"]).issubset(tab.columns)
     variant_row = tab.loc[tab["name"] == "student_t_nu_7"].iloc[0]
     assert int(variant_row["n_1x2_predictions"]) == 1
+
+
+def _stacking_rich_matches_df() -> pd.DataFrame:
+    rows = []
+    for i in range(1, 8):
+        row = {
+            "match_id": i,
+            "date": f"2020-0{(i % 9) + 1}-01",
+            "season": "2019/2020",
+            "stage": i,
+            "home_team_id": 1,
+            "away_team_id": 2,
+            "home_goals": i % 3,
+            "away_goals": (i + 1) % 3,
+            "S_home": [1.0, 0.5, 0.0][i % 3],
+            "possession_home": 55.0,
+            "possession_away": 45.0,
+            "HST": 5,
+            "AST": 3,
+        }
+        for j in range(1, 12):
+            row[f"home_player_Y{j}"] = [1, 3, 3, 3, 3, 6, 6, 6, 8, 8, 10][j - 1]
+            row[f"away_player_Y{j}"] = [1, 3, 3, 3, 3, 6, 6, 6, 8, 8, 10][j - 1]
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def test_stacking_with_rolling_dominance_and_formation_runs_end_to_end():
+    cfg = GlickoConfig(
+        rating_system="glicko2",
+        rating_mode="team",
+        period_mode="per_match",
+        stacking_enabled=True,
+        stacking_min_matches=3,
+        stacking_model="ridge",
+        stacking_formation_enabled=True,
+        stacking_rolling_dominance_enabled=True,
+    )
+    res = run_backtest(_stacking_rich_matches_df(), cfg, return_predictions=True)
+    assert res["n_predictions"] == 7
+    preds = res["predictions"].sort_values("match_id").reset_index(drop=True)
+    assert float(preds.loc[3, "stacking_n_fit"]) >= 3.0

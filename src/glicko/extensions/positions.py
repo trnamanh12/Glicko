@@ -107,3 +107,20 @@ def compute_position_weights(
 	if not (s > 0.0 and math.isfinite(s)):
 		return {}
 	return {pid: float(w / s) for pid, w in weights_raw.items()}
+
+
+def compute_midfield_density_gap(row: pd.Series) -> float:
+    """Return home_midfield_count - away_midfield_count."""
+    def count_mid(side: str) -> int:
+        count = 0
+        for i in range(1, 12):
+            y_col = f"{side}_player_Y{i}"
+            if y_col in row and not pd.isna(row[y_col]):
+                try:
+                    y = int(float(row[y_col]))
+                    if 5 <= y <= 7:
+                        count += 1
+                except Exception:
+                    pass
+        return count
+    return float(count_mid("home") - count_mid("away"))

@@ -65,14 +65,21 @@ def age_adjusted_sigma(
 ) -> float:
     """Adjust initial sigma based on age.
 
-    A simple linear rule:
-        sigma = base_sigma + sigma_age_adj * (age - age_pivot)
+    Rule:
+        sigma = base_sigma + sigma_age_adj * max(0, age_pivot - age) / age_pivot
 
     Clamped to be strictly positive.
 """
     if age is None or not math.isfinite(float(age)):
         return float(base_sigma)
-    out = float(base_sigma) + float(sigma_age_adj) * (float(age) - float(age_pivot))
+    
+    age_f = float(age)
+    pivot_f = float(age_pivot)
+    
+    # Younger players have higher initial volatility
+    adj_factor = max(0.0, pivot_f - age_f) / pivot_f if pivot_f > 0 else 0.0
+    out = float(base_sigma) + float(sigma_age_adj) * adj_factor
+    
     if not math.isfinite(out):
         return float(base_sigma)
     return float(max(float(min_sigma), out))
@@ -83,18 +90,25 @@ def age_adjusted_RD(
     base_RD: float,
     age: float | None,
     rd_age_adj: float = 0.0,
-    age_pivot: float = 27.0,
+    age_pivot: float = 27.4,
     min_RD: float = 1.0,
     max_RD: float | None = None,
 ) -> float:
     """Adjust initial RD based on age (optional).
+
+    Rule:
+        RD = base_RD + rd_age_adj * max(0, age_pivot - age) / age_pivot
 
     Not currently wired into config (kept as a helper for future experiments).
 """
     if age is None or not math.isfinite(float(age)):
         out = float(base_RD)
     else:
-        out = float(base_RD) + float(rd_age_adj) * (float(age) - float(age_pivot))
+        age_f = float(age)
+        pivot_f = float(age_pivot)
+        adj_factor = max(0.0, pivot_f - age_f) / pivot_f if pivot_f > 0 else 0.0
+        out = float(base_RD) + float(rd_age_adj) * adj_factor
+        
     if not math.isfinite(out):
         out = float(base_RD)
     out = max(float(min_RD), out)

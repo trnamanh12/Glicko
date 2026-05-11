@@ -23,7 +23,7 @@ class GlickoConfig:
     # --- high-level modes ---
     rating_system: RatingSystem = "glicko2"
     rating_mode: RatingMode = "team"
-    period_mode: PeriodMode = "per_match"
+    period_mode: PeriodMode = "per_stage"
 
     # --- common core ---
     initial_R: float = 1500.0
@@ -75,21 +75,31 @@ class GlickoConfig:
     ordered_logit_l2: float = 1e-3
 
     stacking_enabled: bool = False
-    stacking_model: StackingModel = "ridge"
+    stacking_lineup_enabled: bool = False
+    stacking_tactical_gap_enabled: bool = False
+    stacking_formation_enabled: bool = False
+    stacking_rolling_dominance_enabled: bool = False
+    stacking_model: StackingModel = "gbdt"
     stacking_min_matches: int = 200
     stacking_refit_mode: OrderedLogitRefitMode = "expanding"
     stacking_window_periods: int | None = None
     stacking_l2: float = 1e-3
     stacking_l1_ratio: float = 0.5
     stacking_max_iter: int = 200
+    # When True (default), the stacking model uses market odds (market_home_E,
+    # market_gap) as input features.  Set to False to evaluate the model fairly
+    # against the market — the market benchmark metrics are still computed and
+    # reported, but the stacking model cannot "see" market odds.
+    stacking_use_market_features: bool = True
 
     market_benchmark_enabled: bool = False
     market_bookmakers: Sequence[str] = field(default_factory=lambda: ("B365", "WH", "VC"))
 
     fifa_prior_enabled: bool = False
     fifa_gamma: float = 10.0
-    fifa_F_center: float = 1500.0
-    fifa_initial_RD: float = 200.0
+    fifa_R_base: float = 1500.0
+    fifa_F_center: float = 67.0
+    fifa_initial_RD: float = 300.0
 
     position_weights_enabled: bool = False
     position_alpha_gk: float = 0.5
@@ -99,10 +109,10 @@ class GlickoConfig:
 
     age_volatility_enabled: bool = False
     sigma_age_adj: float = 0.02
-    age_pivot: float = 24.0
+    age_rd_enabled: bool = False
+    rd_age_adj: float = 25.0
+    age_pivot: float = 27.4
 
-    tactical_covariate_enabled: bool = False
-    tactical_beta: float = 0.0
 
     dominance_weighting_enabled: bool = False
     dominance_kappa: float = 0.3
@@ -110,16 +120,16 @@ class GlickoConfig:
     dominance_shots_enabled: bool = True
     dominance_sot_enabled: bool = True
     dominance_corners_enabled: bool = True
-    dominance_possession_weight: float = 0.5
+    dominance_possession_weight: float = 0.2
     dominance_shots_weight: float = 0.25
-    dominance_sot_weight: float = 0.35
+    dominance_sot_weight: float = 0.4
     dominance_corners_weight: float = 0.15
     # Legacy aliases kept for older experiment configs; the multi-factor
     # dominance implementation uses the explicit component weights above.
     dominance_w1: float = 0.5
     dominance_w2: float = 0.35
     dominance_w3: float = 0.15
-    dominance_lucky_possession_threshold: float = 0.461
+    dominance_lucky_possession_threshold: float = 0.48
 
     # --- Structural Shocks ---
     shock_enabled: bool = False
@@ -179,6 +189,9 @@ class GlickoConfig:
             ("dominance_sot_weight", self.dominance_sot_weight),
             ("dominance_corners_weight", self.dominance_corners_weight),
             ("dominance_lucky_possession_threshold", self.dominance_lucky_possession_threshold),
+            ("sigma_age_adj", self.sigma_age_adj),
+            ("rd_age_adj", self.rd_age_adj),
+            ("age_pivot", self.age_pivot),
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite, got {val!r}")
@@ -189,6 +202,9 @@ class GlickoConfig:
             ("dominance_shots_weight", self.dominance_shots_weight),
             ("dominance_sot_weight", self.dominance_sot_weight),
             ("dominance_corners_weight", self.dominance_corners_weight),
+            ("sigma_age_adj", self.sigma_age_adj),
+            ("rd_age_adj", self.rd_age_adj),
+            ("age_pivot", self.age_pivot),
         ):
             if val < 0.0:
                 raise ValueError(f"{name} must be >= 0, got {val!r}")
@@ -358,6 +374,12 @@ class GlickoConfig:
             raise ValueError(
                 "stacking_window_periods must be > 0 when provided, "
                 f"got {self.stacking_window_periods!r}"
+            )
+
+        if self.stacking_enabled and self.stacking_model not in ("ridge", "elastic_net") and self.market_benchmark_enabled and self.stacking_use_market_features:
+            raise ValueError(
+                "stacking_use_market_features must be False when using non-linear stacking_model "
+                "to prevent market data leakage into a non-linear model."
             )
 
         if self.market_benchmark_enabled:

@@ -1,11 +1,11 @@
-"""Tests for tactical covariate wiring in the backtest (Spec §19)."""
+"""Tests for tactical covariate gaps in the backtest (stacking features)."""
 
 import pandas as pd
 import pytest
 
 from glicko.config import GlickoConfig
 from glicko.eval.backtest import run_backtest
-from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
+from glicko.extensions.tactical import TacticalLookup, tactical_raw_gaps
 
 
 def _small_matches_df() -> pd.DataFrame:
@@ -25,102 +25,49 @@ def _small_matches_df() -> pd.DataFrame:
     )
 
 
-class TestTacticalRatingShift:
-    def test_no_lookup_returns_zero(self):
-        shift = tactical_rating_shift_R(
+class TestTacticalRawGaps:
+    def test_no_lookup_returns_empty(self):
+        gaps = tactical_raw_gaps(
             home_team_id=1,
             away_team_id=2,
             match_date=pd.Timestamp("2020-01-01"),
             lookup=None,
-            beta=5.0,
         )
-        assert shift == 0.0
+        assert gaps == {}
 
-    def test_known_teams_return_nonzero(self, tmp_path):
+    def test_known_teams_return_gaps(self, tmp_path):
+        csv = tmp_path / "team_attr.csv"
+        csv.write_text(
+            "id,team_api_id,date,buildUpPlaySpeed,defencePressure\n"
+            "1,10,2015-01-01,70,60\n"
+            "2,20,2015-01-01,30,40\n"
+        )
+        lookup = TacticalLookup(str(csv))
+        gaps = tactical_raw_gaps(
+            home_team_id=10,
+            away_team_id=20,
+            match_date=pd.Timestamp("2015-08-15"),
+            lookup=lookup,
+        )
+        # Should contain gap features for the columns present
+        assert "buildUpPlaySpeed_gap" in gaps
+        assert "defencePressure_gap" in gaps
+        # 70 - 30 = 40
+        assert gaps["buildUpPlaySpeed_gap"] == 40.0
+        # 60 - 40 = 20
+        assert gaps["defencePressure_gap"] == 20.0
+
+    def test_missing_team_returns_empty(self, tmp_path):
         csv = tmp_path / "team_attr.csv"
         csv.write_text(
             "id,team_api_id,date,buildUpPlaySpeed,defencePressure\n"
             "1,10,2015-01-01,70,50\n"
-            "2,20,2015-01-01,50,30\n"
         )
         lookup = TacticalLookup(str(csv))
-        shift = tactical_rating_shift_R(
-            home_team_id=10,
-            away_team_id=20,
-            match_date=pd.Timestamp("2015-08-15"),
-            lookup=lookup,
-            beta=5.0,
-        )
-        # Home team has higher tactical score => positive shift
-        assert shift > 0.0
-
-    def test_missing_team_returns_zero(self, tmp_path):
-        csv = tmp_path / "team_attr.csv"
-        csv.write_text(
-            "id,team_api_id,date,buildUpPlaySpeed\n"
-            "1,10,2015-01-01,70\n"
-        )
-        lookup = TacticalLookup(str(csv))
-        shift = tactical_rating_shift_R(
+        gaps = tactical_raw_gaps(
             home_team_id=10,
             away_team_id=999,  # not in CSV
             match_date=pd.Timestamp("2015-08-15"),
             lookup=lookup,
-            beta=5.0,
         )
-        assert shift == 0.0
-
-    def test_beta_zero_returns_zero(self, tmp_path):
-        csv = tmp_path / "team_attr.csv"
-        csv.write_text(
-            "id,team_api_id,date,buildUpPlaySpeed\n"
-            "1,10,2015-01-01,70\n"
-            "2,20,2015-01-01,50\n"
-        )
-        lookup = TacticalLookup(str(csv))
-        shift = tactical_rating_shift_R(
-            home_team_id=10,
-            away_team_id=20,
-            match_date=pd.Timestamp("2015-08-15"),
-            lookup=lookup,
-            beta=0.0,
-        )
-        assert shift == 0.0
-
-
-class TestTacticalInBacktest:
-    def test_tactical_disabled_no_column(self):
-        """Tactical disabled => no tactical_delta_R column in predictions."""
-        df = _small_matches_df()
-        cfg = GlickoConfig(tactical_covariate_enabled=False)
-        res = run_backtest(df, cfg, return_predictions=True)
-        pred = res["predictions"]
-        assert "tactical_delta_R" not in pred.columns
-
-    def test_tactical_enabled_without_csv_still_runs(self):
-        """Tactical enabled but no CSV => shift is 0, column still present."""
-        df = _small_matches_df()
-        cfg = GlickoConfig(tactical_covariate_enabled=True, tactical_beta=5.0)
-        res = run_backtest(df, cfg, return_predictions=True)
-        pred = res["predictions"]
-        assert "tactical_delta_R" in pred.columns
-        assert (pred["tactical_delta_R"] == 0.0).all()
-
-    def test_tactical_enabled_with_csv_produces_shift(self, tmp_path):
-        """Tactical enabled with CSV => shift values appear in predictions."""
-        csv = tmp_path / "team_attr.csv"
-        csv.write_text(
-            "id,team_api_id,date,buildUpPlaySpeed,defencePressure\n"
-            "1,10,2015-01-01,80,60\n"
-            "2,20,2015-01-01,40,30\n"
-            "3,30,2015-01-01,50,50\n"
-        )
-        df = _small_matches_df()
-        cfg = GlickoConfig(tactical_covariate_enabled=True, tactical_beta=5.0)
-        res = run_backtest(
-            df, cfg, return_predictions=True, team_attributes_csv=str(csv)
-        )
-        pred = res["predictions"]
-        assert "tactical_delta_R" in pred.columns
-        # At least one match should have non-zero shift (teams 10 vs 20 differ).
-        assert pred["tactical_delta_R"].abs().max() > 0.0
+        assert gaps == {}

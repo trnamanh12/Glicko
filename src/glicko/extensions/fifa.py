@@ -67,3 +67,38 @@ class PlayerAttributesLookup:
             return int(val)
         except Exception:
             return None
+
+
+def compute_lineup_quality_gaps(
+    row: pd.Series,
+    match_date: pd.Timestamp,
+    lookup: "PlayerAttributesLookup | None"
+) -> tuple[float, float]:
+    """Return (lineup_rating_gap, star_power_gap) for the match."""
+    if lookup is None:
+        return 0.0, 0.0
+    
+    def get_team_ratings(side: str) -> list[float]:
+        ratings = []
+        for i in range(1, 12):
+            col = f"{side}_player_{i}"
+            if col in row and not pd.isna(row[col]):
+                try:
+                    pid = int(float(row[col]))
+                    r = lookup.get_overall_rating(pid, match_date)
+                    if r is not None:
+                        ratings.append(float(r))
+                except Exception:
+                    pass
+        return ratings
+
+    h_ratings = get_team_ratings("home")
+    a_ratings = get_team_ratings("away")
+    
+    h_mean = sum(h_ratings) / len(h_ratings) if h_ratings else 0.0
+    a_mean = sum(a_ratings) / len(a_ratings) if a_ratings else 0.0
+    
+    h_top3 = sum(sorted(h_ratings, reverse=True)[:3]) / 3.0 if len(h_ratings) >= 3 else h_mean
+    a_top3 = sum(sorted(a_ratings, reverse=True)[:3]) / 3.0 if len(a_ratings) >= 3 else a_mean
+    
+    return h_mean - a_mean, h_top3 - a_top3

@@ -25,7 +25,7 @@ class TeamHomeAdvantageTracker:
 
     baseline_R: float = 0.0
     alpha: float = 0.15
-    k_R: float = 50.0
+    k_R: float = 50.0 # Scaling factor for how much to update the home advantage from a single match result.
     _state: dict[EntityKey, float] = field(default_factory=dict)
     _home_matches: dict[EntityKey, int] = field(default_factory=dict)
 
@@ -65,8 +65,8 @@ class TeamHomeAdvantageTracker:
         e_val = float(E)
         if not math.isfinite(e_val):
             e_val = 0.5
-        target = (s_val - e_val) * float(self.k_R)
-        updated = (1.0 - float(self.alpha)) * current + float(self.alpha) * target
+        implied_H = current + (s_val - e_val) * float(self.k_R)
+        updated = (1.0 - float(self.alpha)) * current + float(self.alpha) * implied_H
         self.set(home_key, updated)
         self._home_matches[home_key] = self.home_matches(home_key) + 1
         return float(updated)

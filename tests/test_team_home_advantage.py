@@ -45,7 +45,7 @@ def test_team_home_advantage_tracker_uses_ewma_update():
     assert tracker.get(key) == pytest.approx(30.0)
 
     updated = tracker.update_from_home_result(key, S=1.0, E=0.25)
-    expected = 0.8 * 30.0 + 0.2 * ((1.0 - 0.25) * 100.0)
+    expected = 0.8 * 30.0 + 0.2 * (30.0 + (1.0 - 0.25) * 100.0)
 
     assert updated == pytest.approx(expected)
     assert tracker.home_matches(key) == 1
@@ -78,7 +78,7 @@ def test_team_home_advantage_in_backtest_boosts_later_home_prediction():
 
     team_home_df = res1["team_home_advantages"].sort_values(["team_id"], kind="mergesort").reset_index(drop=True)
     team1 = team_home_df.loc[team_home_df["team_id"] == 1].iloc[0]
-    expected_final = 0.2 * 40.0 + 0.8 * ((1.0 - float(pred1.loc[1, "home_E"])) * 100.0)
+    expected_final = 0.2 * 40.0 + 0.8 * (40.0 + (1.0 - float(pred1.loc[1, "home_E"])) * 100.0)
 
     assert float(team1["team_home_advantage_R"]) == pytest.approx(expected_final)
     assert int(team1["home_matches"]) == 2

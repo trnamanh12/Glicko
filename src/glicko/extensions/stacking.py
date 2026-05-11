@@ -23,7 +23,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import expit
+from scipy.special import expit, log_expit
 
 from glicko.config import GlickoConfig, StackingModel
 from glicko.extensions.draw_model import MIN_PROB, clip_prob, logit_home_E_scalar
@@ -78,10 +78,21 @@ def stacking_feature_names(config: GlickoConfig) -> tuple[str, ...]:
         names.append("unbeaten_delta_R")
     if config.team_home_advantage_enabled:
         names.append("team_home_advantage_R")
-    if config.tactical_covariate_enabled:
-        names.append("tactical_delta_R")
-    if config.market_benchmark_enabled:
+
+    if config.market_benchmark_enabled and getattr(config, "stacking_use_market_features", True):
         names.extend(["market_home_E", "market_gap"])
+
+    # --- New stacking-only feature blocks (Features 3-6) ---
+    if getattr(config, "stacking_lineup_enabled", False):
+        names.extend(["lineup_rating_gap", "star_power_gap"])
+    if getattr(config, "stacking_tactical_gap_enabled", False):
+        from glicko.extensions.tactical import TACTICAL_COLS
+        for col in TACTICAL_COLS:
+            names.append(f"{col}_gap")
+    if getattr(config, "stacking_formation_enabled", False):
+        names.append("midfield_density_gap")
+    if getattr(config, "stacking_rolling_dominance_enabled", False):
+        names.extend(["rolling_possession_gap", "rolling_sot_gap"])
 
     return tuple(names)
 
@@ -93,9 +104,10 @@ def build_stacking_feature_map(
     away_RD: float,
     form_delta_R: float = 0.0, 
     unbeaten_delta_R: float = 0.0,
-    tactical_delta_R: float = 0.0,
+
     team_home_advantage_R: float = 0.0,
     market_home_E: float = float("nan"),
+    extra_features: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Build the raw feature map used by the stacker."""
     home_E_base_scalar = float(home_E_base_scalar)
@@ -112,7 +124,7 @@ def build_stacking_feature_map(
         market_home_E = 0.0
         market_gap = 0.0
 
-    return {
+    base_map = {
         "home_E_base_logit": base_logit,
         "home_RD": _finite_or_zero(home_RD),
         "away_RD": _finite_or_zero(away_RD),
@@ -121,10 +133,14 @@ def build_stacking_feature_map(
         "form_delta_R": _finite_or_zero(form_delta_R),
         "unbeaten_delta_R": _finite_or_zero(unbeaten_delta_R),
         "team_home_advantage_R": _finite_or_zero(team_home_advantage_R),
-        "tactical_delta_R": _finite_or_zero(tactical_delta_R),
+
         "market_home_E": _finite_or_zero(market_home_E),
         "market_gap": _finite_or_zero(market_gap),
     }
+    if extra_features is not None:
+        for k, v in extra_features.items():
+            base_map[k] = _finite_or_zero(v)
+    return base_map
 
 
 def _feature_matrix_from_map_rows(
@@ -177,36 +193,16 @@ def _prepare_standardization(X: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
     return X_std, means, scales
 
 
-def _ridge_theta(X_std: np.ndarray, z: np.ndarray, *, l2: float) -> np.ndarray:
-    """Closed-form ridge solution on standardized features."""
-    n_samples, n_features = X_std.shape
-    X_aug = np.column_stack([np.ones(n_samples, dtype=float), X_std])
-    y = np.asarray(z, dtype=float)
-    if y.ndim != 1 or y.shape[0] != n_samples:
-        raise ValueError("z must be a 1D array with the same number of rows as X")
-
-    if l2 <= 0.0:
-        theta, *_ = np.linalg.lstsq(X_aug, y, rcond=None)
-        return np.asarray(theta, dtype=float)
-
-    reg = np.zeros(n_features + 1, dtype=float)
-    reg[1:] = float(l2)
-    gram = X_aug.T @ X_aug
-    rhs = X_aug.T @ y
-    theta = np.linalg.solve(gram + np.diag(reg), rhs)
-    return np.asarray(theta, dtype=float)
-
-
-def _fit_elastic_net_theta(
+def _fit_logistic_regression_theta(
     X_std: np.ndarray,
-    z: np.ndarray,
+    y: np.ndarray,
     *,
     l2: float,
     l1_ratio: float,
     max_iter: int,
     initial_theta: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fit elastic-net parameters with a smooth L1 penalty.
+    """Fit logistic regression parameters with Ridge or ElasticNet penalty.
 
     The penalty is convex and deterministic; the smooth approximation keeps the
     objective differentiable for L-BFGS-B.
@@ -223,21 +219,29 @@ def _fit_elastic_net_theta(
     l1_ratio = float(l1_ratio)
     l1_weight = l2 * l1_ratio
     ridge_weight = l2 * (1.0 - l1_ratio)
-    z = np.asarray(z, dtype=float)
+    y = np.asarray(y, dtype=float)
 
     def objective(theta: np.ndarray) -> tuple[float, np.ndarray]:
         intercept = float(theta[0])
         beta = np.asarray(theta[1:], dtype=float)
-        pred = intercept + X_std @ beta
-        resid = pred - z
-        loss = 0.5 * float(np.dot(resid, resid))
+        pred_z = intercept + X_std @ beta
+        
+        # Binary Cross-Entropy / Log-Loss
+        loss = -float(np.sum(y * log_expit(pred_z) + (1.0 - y) * log_expit(-pred_z)))
+        
+        # Penalties
         loss += 0.5 * ridge_weight * float(np.dot(beta, beta))
         loss += l1_weight * float(np.sum(np.sqrt(beta * beta + _STACKING_L1_SMOOTH_EPS)))
+
+        # Gradient
+        p = expit(pred_z)
+        resid = p - y
 
         grad_intercept = float(np.sum(resid))
         grad_beta = X_std.T @ resid
         grad_beta = grad_beta + ridge_weight * beta
         grad_beta = grad_beta + l1_weight * (beta / np.sqrt(beta * beta + _STACKING_L1_SMOOTH_EPS))
+        
         grad = np.concatenate(([grad_intercept], np.asarray(grad_beta, dtype=float)))
         return (loss, grad)
 
@@ -249,7 +253,7 @@ def _fit_elastic_net_theta(
         options={"maxiter": int(max_iter)},
     )
     if not res.success:
-        raise RuntimeError(f"Elastic-net fit failed: {res.message}")
+        raise RuntimeError(f"Logistic regression fit failed: {res.message}")
     return np.asarray(res.x, dtype=float)
 
 
@@ -280,10 +284,16 @@ def fit_stacking_model(
         raise ValueError("feature_names must match X columns")
 
     X_std, means, scales = _prepare_standardization(X)
-    z = np.asarray(logit_home_E_scalar(np.clip(y, STACKING_TARGET_EPS, 1.0 - STACKING_TARGET_EPS), eps=STACKING_TARGET_EPS), dtype=float)
+    y_clipped = np.clip(y, STACKING_TARGET_EPS, 1.0 - STACKING_TARGET_EPS)
 
     if model == "ridge":
-        theta = _ridge_theta(X_std, z, l2=float(l2))
+        theta = _fit_logistic_regression_theta(
+            X_std,
+            y_clipped,
+            l2=float(l2),
+            l1_ratio=0.0,
+            max_iter=int(max_iter),
+        )
         intercept = float(theta[0])
         coef = np.asarray(theta[1:], dtype=float)
         return StackingParams(
@@ -303,9 +313,9 @@ def fit_stacking_model(
         initial_theta = None
         if initial_params is not None and tuple(initial_params.feature_names) == tuple(feature_names):
             initial_theta = np.concatenate(([float(initial_params.intercept)], np.asarray(initial_params.coef, dtype=float)))
-        theta = _fit_elastic_net_theta(
+        theta = _fit_logistic_regression_theta(
             X_std,
-            z,
+            y_clipped,
             l2=float(l2),
             l1_ratio=float(l1_ratio),
             max_iter=int(max_iter),
@@ -344,7 +354,7 @@ def fit_stacking_model(
             early_stopping=False,
             random_state=0,
         )
-        estimator.fit(X_std, z)
+        estimator.fit(X_std, y_clipped)
         return StackingParams(
             model=model,
             feature_names=tuple(feature_names),
@@ -385,10 +395,10 @@ def predict_stacked_home_E(
     if params.model == "gbdt":
         if params.gbdt_model is None:
             raise RuntimeError("GBDT stacking params are missing the fitted estimator")
-        z = float(np.asarray(params.gbdt_model.predict(X.reshape(1, -1)), dtype=float)[0])
+        p = float(np.asarray(params.gbdt_model.predict(X.reshape(1, -1)), dtype=float)[0])
     else:
         z = float(params.intercept + float(np.dot(params.coef, X)))
-    p = float(expit(z))
+        p = float(expit(z))
     return float(clip_prob(p, eps=float(params.target_eps)))
 
 

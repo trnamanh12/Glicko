@@ -10,7 +10,7 @@ rolling-origin backtest:
 Supports:
 - Team mode: 2 Game objects per match (home team vs away team).
 - Player mode: up to 22 Game objects per match (each player vs opposing team).
-  Uses team ratings as opponent aggregate (Spec §2.4 Option A).
+  Uses team ratings as opponent aggregate (Spec §2.4 Option A).hy
   Optionally applies position-based weights (Spec §18).
 - Hybrid mode: team + player entities updated in parallel.
   Prediction uses team ratings; player ratings updated alongside.
@@ -64,7 +64,7 @@ from glicko.extensions.stacking import (
 )
 from glicko.extensions.positions import compute_position_weights
 from glicko.extensions.team_home_advantage import TeamHomeAdvantageTracker
-from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
+from glicko.extensions.tactical import TacticalLookup
 from glicko.extensions.unbeaten import UnbeatenStreakTracker
 from glicko.io.storage import write_current_ratings, write_predictions, write_ratings_history
 from glicko.types import EntityKey, EntityState, Game
@@ -257,8 +257,8 @@ def _build_player_games(
 ) -> dict[EntityKey, Game]:
 	"""Build per-player Game objects for one side of a match.
 
-	Each player plays one "game" against the opposing team's aggregate rating
-	(Spec §2.4 Option A). Weights sum to 1.0 per side.
+	Each player plays one "game" against the opposing team's aggregate rating.
+	Weights sum to 1.0 per side.
 
 	Note [Position Weighting]: If enabled, weights are distributed based on tactical position 
 	(e.g., attackers might get more weight for a win). Otherwise, they are distributed 
@@ -321,33 +321,35 @@ def _initialise_backtest_lookups(
 ) -> tuple[TacticalLookup | None, Any | None, Any | None]:
 	"""Build optional extension lookups without hiding setup order."""
 	tactical_lookup: TacticalLookup | None = None
-	if config.tactical_covariate_enabled:
+	if getattr(config, "stacking_tactical_gap_enabled", False):
 		if team_attributes_csv is not None:
 			tactical_lookup = TacticalLookup(team_attributes_csv)
 		else:
 			logger.warning(
-				"tactical_covariate_enabled=True but no team_attributes_csv provided; "
-				"tactical shift will be 0 for all matches."
+				"Tactical features enabled but no team_attributes_csv provided; "
+				"tactical shift and gaps will be 0 for all matches."
 			)
 
 	fifa_lookup: Any | None = None
 	age_lookup: Any | None = None
-	if is_player_mode:
-		if config.fifa_prior_enabled and player_attributes_csv is not None:
-			from glicko.extensions.fifa import PlayerAttributesLookup
+	
+	needs_fifa = config.fifa_prior_enabled or getattr(config, "stacking_lineup_enabled", False)
+	if needs_fifa and player_attributes_csv is not None:
+		from glicko.extensions.fifa import PlayerAttributesLookup
+		fifa_lookup = PlayerAttributesLookup(player_attributes_csv)
 
-			fifa_lookup = PlayerAttributesLookup(player_attributes_csv)
-		if config.age_volatility_enabled and player_csv is not None:
-			from glicko.extensions.age import PlayerLookup
-
-			age_lookup = PlayerLookup(player_csv)
+	if is_player_mode and config.age_volatility_enabled and player_csv is not None:
+		from glicko.extensions.age import PlayerLookup
+		age_lookup = PlayerLookup(player_csv)
 
 	return tactical_lookup, fifa_lookup, age_lookup
 
 
+from glicko.extensions.rolling_stats import RollingDominanceTracker
+
 def _initialise_backtest_trackers(
 	config: GlickoConfig,
-) -> tuple[FormTracker | None, UnbeatenStreakTracker | None, TeamHomeAdvantageTracker | None]:
+) -> tuple[FormTracker | None, UnbeatenStreakTracker | None, TeamHomeAdvantageTracker | None, RollingDominanceTracker | None]:
 	"""Create prediction-layer trackers used during the rolling backtest."""
 	form_tracker: FormTracker | None = None
 	if config.form_enabled:
@@ -365,7 +367,11 @@ def _initialise_backtest_trackers(
 			k_R=float(config.team_home_advantage_k_R),
 		)
 
-	return form_tracker, unbeaten_tracker, team_home_tracker
+	rolling_dominance_tracker: RollingDominanceTracker | None = None
+	if getattr(config, "stacking_rolling_dominance_enabled", False):
+		rolling_dominance_tracker = RollingDominanceTracker()
+
+	return form_tracker, unbeaten_tracker, team_home_tracker, rolling_dominance_tracker
 
 
 def _fit_draw_model_for_period(
@@ -497,7 +503,7 @@ def run_backtest(
 		player_attributes_csv=player_attributes_csv,
 	)
 	registry = EntityRegistry(config, fifa_lookup=fifa_lookup, age_lookup=age_lookup) # registry holds base states without inactivity growth applied
-	form_tracker, unbeaten_tracker, team_home_tracker = _initialise_backtest_trackers(config)
+	form_tracker, unbeaten_tracker, team_home_tracker, rolling_dominance_tracker = _initialise_backtest_trackers(config)
 
 	pred_rows: list[dict[str, Any]] = []
 	draw_history: list[tuple[int, float, int]] = []
@@ -541,11 +547,13 @@ def run_backtest(
 			a_key: EntityKey = ("team", int(row["away_team_id"]))
 			# Important: first appearance should not accumulate fictitious inactivity.
 			if registry.get(h_key) is None:
-				h_state = registry.get_or_create(h_key, match_date=row["date"])
+				h_lineup = extract_lineup_ids(row, "home")
+				h_state = registry.get_or_create(h_key, match_date=row["date"], lineup_ids=h_lineup)
 				h_state.last_active_period = int(t)
 				h_state.last_active_date = _as_match_date(row["date"])
 			if registry.get(a_key) is None:
-				a_state = registry.get_or_create(a_key, match_date=row["date"])
+				a_lineup = extract_lineup_ids(row, "away")
+				a_state = registry.get_or_create(a_key, match_date=row["date"], lineup_ids=a_lineup)
 				a_state.last_active_period = int(t)
 				a_state.last_active_date = _as_match_date(row["date"])
 
@@ -604,6 +612,7 @@ def run_backtest(
 		prediction_form_tracker = form_tracker.snapshot() if form_tracker is not None else None
 		prediction_unbeaten_tracker = unbeaten_tracker.snapshot() if unbeaten_tracker is not None else None
 		prediction_team_home_tracker = team_home_tracker.snapshot() if team_home_tracker is not None else None
+		prediction_rolling_dominance_tracker = rolling_dominance_tracker.snapshot() if rolling_dominance_tracker is not None else None
 
 		games_by_entity: dict[EntityKey, list[Game]] = {}
 		activity_date_by_entity: dict[EntityKey, date] = {}
@@ -618,22 +627,11 @@ def run_backtest(
 			h_eff = eff_snapshot[h_key]
 			a_eff = eff_snapshot[a_key]
 
-			# Compute tactical shift (prediction-layer only, Spec §19).
-			tactical_delta_R = 0.0
-			if config.tactical_covariate_enabled:
-				tactical_delta_R = tactical_rating_shift_R(
-					home_team_id=int(row["home_team_id"]),
-					away_team_id=int(row["away_team_id"]),
-					match_date=row["date"],
-					lookup=tactical_lookup,
-					beta=config.tactical_beta,
-				)
-
 			# Prediction uses team ratings regardless of rating_mode (Spec §2.4).
 			team_home_advantage_R = float(config.home_advantage_R)
 			if prediction_team_home_tracker is not None:
 				team_home_advantage_R = float(prediction_team_home_tracker.get(h_key))
-			base_H = team_home_advantage_R + tactical_delta_R
+			base_H = team_home_advantage_R
 			# home_E_base is the predicted home win probability from ratings alone, before applying any prediction-layer covariate shifts (form, unbeaten, tactical, market, stacking).
 			home_E_base = predict_home_E(
 				rating_system=config.rating_system,
@@ -697,15 +695,40 @@ def run_backtest(
 					)
 				)
 
+			extra_features = {}
+			if config.stacking_lineup_enabled:
+				from glicko.extensions.fifa import compute_lineup_quality_gaps
+				h_mean_gap, h_top3_gap = compute_lineup_quality_gaps(row, match_date, fifa_lookup)
+				extra_features["lineup_rating_gap"] = h_mean_gap
+				extra_features["star_power_gap"] = h_top3_gap
+
+			# We check if the stacking formation feature is enabled. If so, we compute the
+			# difference in midfield density (derived from player Y-coordinates on the pitch)
+			# to capture tactical formation matchups (e.g., 4-5-1 vs 4-3-3 midfield battle).
+			if config.stacking_formation_enabled:
+				from glicko.extensions.positions import compute_midfield_density_gap
+				extra_features["midfield_density_gap"] = compute_midfield_density_gap(row)
+
+			if config.stacking_tactical_gap_enabled:
+				from glicko.extensions.tactical import tactical_raw_gaps
+				raw_gaps = tactical_raw_gaps(int(row["home_team_id"]), int(row["away_team_id"]), match_date, tactical_lookup)
+				extra_features.update(raw_gaps)
+
+			if config.stacking_rolling_dominance_enabled:
+				if prediction_rolling_dominance_tracker is not None:
+					poss_gap, sot_gap = prediction_rolling_dominance_tracker.get_gaps(h_key, a_key)
+					extra_features["rolling_possession_gap"] = poss_gap
+					extra_features["rolling_sot_gap"] = sot_gap
+
 			stacking_feature_map = build_stacking_feature_map(
 				home_E_base_scalar=home_E_base_scalar,
 				home_RD=float(h_eff.RD),
 				away_RD=float(a_eff.RD),
 				form_delta_R=float(form_delta_R),
 				unbeaten_delta_R=float(unbeaten_delta_R),
-				tactical_delta_R=float(tactical_delta_R),
 				team_home_advantage_R=float(team_home_advantage_R),
 				market_home_E=float(market_home_E),
+				extra_features=extra_features,
 			)
 
 			home_E_scalar = float(home_E_base_scalar)
@@ -822,9 +845,7 @@ def run_backtest(
 				pred_row["unbeaten_away"] = int(unbeaten_away)
 				pred_row["unbeaten_delta_R"] = float(unbeaten_delta_R)
 
-			# Tactical diagnostic column.
-			if config.tactical_covariate_enabled:
-				pred_row["tactical_delta_R"] = float(tactical_delta_R)
+
 
 			# Optional: add market benchmark (pre-match) columns.
 			if config.market_benchmark_enabled:
@@ -873,6 +894,13 @@ def run_backtest(
 					h_key,
 					a_key,
 					float(row["S_home"]),
+				)
+
+			if rolling_dominance_tracker is not None:
+				rolling_dominance_tracker.update_from_match(
+					h_key,
+					a_key,
+					row
 				)
 
 			# 2) Build per-entity games for this rating period.

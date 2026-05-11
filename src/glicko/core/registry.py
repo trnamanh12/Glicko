@@ -3,7 +3,7 @@ from typing import Dict, Optional
 from glicko.types import EntityKey, EntityState
 from glicko.config import GlickoConfig
 from glicko.extensions.fifa import PlayerAttributesLookup
-from glicko.extensions.age import PlayerLookup, age_adjusted_sigma, calculate_age
+from glicko.extensions.age import PlayerLookup, age_adjusted_sigma, calculate_age, age_adjusted_RD
 
 class EntityRegistry:
     """
@@ -22,7 +22,7 @@ class EntityRegistry:
         self.age_lookup = age_lookup
         self._states: Dict[EntityKey, EntityState] = {}
 
-    def get_or_create(self, key: EntityKey, match_date: pd.Timestamp) -> EntityState:
+    def get_or_create(self, key: EntityKey, match_date: pd.Timestamp, lineup_ids: Optional[list[int]] = None) -> EntityState:
         """
         Retrieves the current state for an entity or creates it with initial values.
         """
@@ -30,11 +30,11 @@ class EntityRegistry:
             return self._states[key]
 
         # Initialize new entity
-        state = self._initialize_entity(key, match_date)
+        state = self._initialize_entity(key, match_date, lineup_ids)
         self._states[key] = state
         return state
 
-    def _initialize_entity(self, key: EntityKey, match_date: pd.Timestamp) -> EntityState:
+    def _initialize_entity(self, key: EntityKey, match_date: pd.Timestamp, lineup_ids: Optional[list[int]] = None) -> EntityState:
         entity_type, entity_id = key
         
         # Base defaults from config
@@ -42,28 +42,52 @@ class EntityRegistry:
         rd = self.config.initial_RD
         sigma = self.config.initial_sigma
 
+        # Apply V2 Extensions for teams
+        if entity_type == "team":
+            # Extension 1: FIFA-informed priors at team level
+            if self.config.fifa_prior_enabled and self.fifa_lookup and lineup_ids:
+                ratings = []
+                for pid in lineup_ids:
+                    overall = self.fifa_lookup.get_overall_rating(pid, match_date)
+                    if overall is not None:
+                        ratings.append(overall)
+                
+                if ratings:
+                    f_team_avg = sum(ratings) / len(ratings)
+                    r = self.config.fifa_R_base + self.config.fifa_gamma * (f_team_avg - self.config.fifa_F_center)
+                    rd = self.config.fifa_initial_RD
+
         # Apply V2 Extensions for players
         if entity_type == "player":
             # Extension 3: FIFA-informed priors
             if self.config.fifa_prior_enabled and self.fifa_lookup:
                 overall = self.fifa_lookup.get_overall_rating(entity_id, match_date)
                 if overall is not None:
-                    # R_init = F_center + gamma * (FIFA - 60)
-                    r = self.config.fifa_F_center + self.config.fifa_gamma * (overall - 60)
+                    # R_init = R_base + gamma * (FIFA - F_center)
+                    r = self.config.fifa_R_base + self.config.fifa_gamma * (overall - self.config.fifa_F_center)
                     rd = self.config.fifa_initial_RD
 
-            # Extension 7: Age-based volatility
-            if self.config.age_volatility_enabled and self.age_lookup:
+            # Extension 7: Age-based volatility/RD
+            if self.age_lookup and (self.config.age_volatility_enabled or self.config.age_rd_enabled):
                 birthday = self.age_lookup.get_birthday(entity_id)
                 if birthday is not None:
                     age = calculate_age(birthday, match_date)
                     if age is not None:
-                        sigma = age_adjusted_sigma(
-                            base_sigma=self.config.initial_sigma,
-                            age=age,
-                            sigma_age_adj=self.config.sigma_age_adj,
-                            age_pivot=self.config.age_pivot,
-                        )
+                        if self.config.age_volatility_enabled:
+                            sigma = age_adjusted_sigma(
+                                base_sigma=self.config.initial_sigma,
+                                age=age,
+                                sigma_age_adj=self.config.sigma_age_adj,
+                                age_pivot=self.config.age_pivot,
+                            )
+                        
+                        if self.config.age_rd_enabled:
+                            rd = age_adjusted_RD(
+                                base_RD=float(rd),
+                                age=age,
+                                rd_age_adj=self.config.rd_age_adj,
+                                age_pivot=self.config.age_pivot,
+                            )
 
         return EntityState(
             R=float(r),
