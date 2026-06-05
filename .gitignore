@@ -7,13 +7,20 @@ __pycache__/
 .DS_Store
 # dataset/
 # *.md
-*.ipynb
-output/
-docs/
-merge_complementary_match_stats.py
+a.ipynb
+# output/
+# docs/
+# merge_complementary_match_stats.py
+chapter/
+notebooks/
 complementary.py
 test_complementary_merge.py
 soccer_forecast_pipeline.py
 .pytest_cache/
 scripts/
 scratch/
+complementary/
+.venv2/
+derived/
+output/
+docs/

@@ -74,7 +74,7 @@ def multiclass_log_loss_1x2_losses(
         raise ValueError("S_home and 1X2 probabilities must have the same shape")
     if y_arr.size == 0:
         return np.asarray([], dtype=float)
-    return -np.log(probs[np.arange(y_arr.size), y_arr])
+    return -np.log(probs[np.arange(y_arr.size), y_arr]) 
 
 
 def ranked_probability_score_losses_1x2(
@@ -207,6 +207,26 @@ def ranked_probability_score(
     if losses.size == 0:
         return float("nan")
     return float(losses.mean())
+
+
+def accuracy_1x2(
+    S_home: np.ndarray,
+    p_home: np.ndarray,
+    p_draw: np.ndarray,
+    p_away: np.ndarray,
+    *,
+    min_prob: float = MIN_PROB,
+) -> float:
+    """Accuracy for away/draw/home ordered predictions."""
+    y_arr = np.asarray(outcome_to_ordinal(S_home), dtype=int)
+    probs = _prepare_probabilities_1x2(p_home, p_draw, p_away, min_prob=min_prob)
+    if y_arr.shape != (probs.shape[0],):
+        raise ValueError("S_home and 1X2 probabilities must have the same shape")
+    if y_arr.size == 0:
+        return float("nan")
+
+    preds = np.argmax(probs, axis=1)
+    return float(np.mean(preds == y_arr))
 
 
 def outcome_calibration_table(

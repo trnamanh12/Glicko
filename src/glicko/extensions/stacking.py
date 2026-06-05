@@ -72,6 +72,7 @@ def stacking_feature_names(config: GlickoConfig) -> tuple[str, ...]:
         "rd_gap",
     ]
 
+    # enabled extensions are used 
     if config.form_enabled:
         names.append("form_delta_R")
     if config.unbeaten_enabled:
@@ -213,7 +214,7 @@ def _fit_logistic_regression_theta(
     else:
         theta0 = np.asarray(initial_theta, dtype=float).copy()
         if theta0.shape != (n_features + 1,):
-            theta0 = np.zeros(n_features + 1, dtype=float)
+            theta0 = np.zeros(n_features + 1, dtype=float) # theta0 shape is (n_features + 1)  
 
     l2 = float(l2)
     l1_ratio = float(l1_ratio)

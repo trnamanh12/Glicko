@@ -58,15 +58,22 @@ class TeamHomeAdvantageTracker:
             _home_matches=dict(self._home_matches),
         )
 
-    def update_from_home_result(self, home_key: EntityKey, *, S: float, E: float) -> float:
+    def update_from_home_result(self, home_key: EntityKey, *, S: float, E: float, update_version: str = "v1_naive") -> float:
         """Update the home team's venue effect from a single home result."""
         current = self.get(home_key)
         s_val = float(S)
         e_val = float(E)
         if not math.isfinite(e_val):
             e_val = 0.5
-        implied_H = current + (s_val - e_val) * float(self.k_R)
-        updated = (1.0 - float(self.alpha)) * current + float(self.alpha) * implied_H
+            
+        if update_version == "v2_bayesian":
+            match_specific_H = self.baseline_R + (s_val - e_val) * float(self.k_R)
+            updated = (1.0 - float(self.alpha)) * current + float(self.alpha) * match_specific_H
+        else:
+            # v1_naive (Random Walk - Overfitting behavior)
+            implied_H = current + (s_val - e_val) * float(self.k_R)
+            updated = (1.0 - float(self.alpha)) * current + float(self.alpha) * implied_H
+            
         self.set(home_key, updated)
         self._home_matches[home_key] = self.home_matches(home_key) + 1
         return float(updated)

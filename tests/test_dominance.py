@@ -65,6 +65,7 @@ class TestSafeFloat:
 
 
 class TestPossessionShareHome:
+    """Tests for computing home possession share from paired home/away possession stats."""
     def test_uses_ratio_when_both_present(self):
         assert _possession_share_home(60.0, 40.0) == pytest.approx(0.6)
 

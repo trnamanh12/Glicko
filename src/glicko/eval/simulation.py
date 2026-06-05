@@ -66,7 +66,7 @@ from glicko.extensions.draw_model import (
 )
 from glicko.extensions.form import FormTracker, standardized_residual
 from glicko.extensions.team_home_advantage import TeamHomeAdvantageTracker
-from glicko.extensions.tactical import TacticalLookup, tactical_rating_shift_R
+from glicko.extensions.tactical import TacticalLookup
 from glicko.extensions.unbeaten import UnbeatenStreakTracker
 from glicko.types import EntityKey, EntityState, Game
 
@@ -392,7 +392,8 @@ def run_season_simulation(
     df["stage"] = df["stage"].astype(int)
 
     season_mask = df["season"] == str(season)
-    prefix_mask = (~season_mask) | (season_mask & (df["stage"] <= int(after_stage)))
+    prior_seasons_mask = df["season"] < str(season)
+    prefix_mask = prior_seasons_mask | (season_mask & (df["stage"] <= int(after_stage)))
     remaining_mask = season_mask & (df["stage"] > int(after_stage))
 
     prefix_df = df[prefix_mask].copy()
@@ -660,7 +661,7 @@ def _sample_discrete_S(prob_home: float, prob_draw: float, u: float) -> float:
 
 
 def _simulate_one_run_live(
-    remaining_periods: list[tuple[int, pd.DataFrame]],
+    remaining_periods: list[tuple[int, list[dict[str, Any]]]],
     ratings: dict[EntityKey, EntityState],
     config: GlickoConfig,
     draw_model_params: OrderedLogitParams | DavidsonParams | None,
@@ -703,10 +704,10 @@ def _simulate_one_run_live(
                 draw_model_params=draw_model_params,
             ) or draw_model_params
 
-        period_start_date = _as_match_date(period_df["date"].iloc[0])
+        period_start_date = _as_match_date(period_df[0]["date"])
 
         # Ensure all teams exist in the ratings dict.
-        for _, row in period_df.iterrows():
+        for row in period_df:
             for tid_col in ("home_team_id", "away_team_id"):
                 key: EntityKey = ("team", int(row[tid_col]))
                 if key not in ratings:
@@ -741,7 +742,7 @@ def _simulate_one_run_live(
         u_arr = rng.random(n_matches)
 
         # [Live Sim Step 2] Sample outcomes for every match in this period
-        for match_i, (_, row) in enumerate(period_df.iterrows()):
+        for match_i, row in enumerate(period_df):
             h_key: EntityKey = ("team", int(row["home_team_id"]))
             a_key: EntityKey = ("team", int(row["away_team_id"]))
             match_date_val = _as_match_date(row["date"])
@@ -750,20 +751,12 @@ def _simulate_one_run_live(
 
             # --- Prediction-time covariates ---
             # [Live Sim Step 2a] Calculate contextual shifts in expected strength based on tracking extensions
-            tactical_delta_R = 0.0
-            if config.tactical_covariate_enabled and tactical_lookup is not None:
-                tactical_delta_R = tactical_rating_shift_R(
-                    home_team_id=int(row["home_team_id"]),
-                    away_team_id=int(row["away_team_id"]),
-                    match_date=row["date"],
-                    lookup=tactical_lookup,
-                    beta=config.tactical_beta,
-                )
-
+            # Note: tactical_covariate_enabled is not currently in GlickoConfig; tactical shift
+            # remains 0.0 in the live simulation (stacking tactical gaps are a separate feature).
             team_home_advantage_R = float(config.home_advantage_R)
             if pred_team_home is not None:
                 team_home_advantage_R = float(pred_team_home.get(h_key))
-            base_H = team_home_advantage_R + tactical_delta_R
+            base_H = team_home_advantage_R
 
             form_delta_R = 0.0
             if pred_form is not None:
@@ -960,7 +953,8 @@ def run_live_season_simulation(
     df["stage"] = df["stage"].astype(int)
 
     season_mask = df["season"] == str(season)
-    prefix_mask = (~season_mask) | (season_mask & (df["stage"] <= int(after_stage)))
+    prior_seasons_mask = df["season"] < str(season)
+    prefix_mask = prior_seasons_mask | (season_mask & (df["stage"] <= int(after_stage)))
     remaining_mask = season_mask & (df["stage"] > int(after_stage))
 
     prefix_df = df[prefix_mask].copy()
@@ -1001,23 +995,21 @@ def run_live_season_simulation(
     # Fit final draw model on complete prefix (same as frozen mode).
     base_draw_params = _fit_final_draw_model(base_draw_history, config, base_draw_params)
 
-    # Build tactical lookup (static, shared across all simulation runs).
+    # tactical_covariate_enabled is not in GlickoConfig; tactical lookup is always None
+    # in live simulation (stacking tactical gaps are a separate, backtest-only feature).
     tactical_lookup: TacticalLookup | None = None
-    if config.tactical_covariate_enabled and team_attributes_csv is not None:
-        tactical_lookup = TacticalLookup(team_attributes_csv)
 
     # ---- Prepare remaining fixtures by period (stage) ----------------------
     # [Step 2] Group remaining fixtures into consecutive periods (stages).
     remaining_df = remaining_df.sort_values(
         ["stage", "date", "match_id"], kind="mergesort"
     )
-    remaining_periods: list[tuple[int, pd.DataFrame]] = []
+    remaining_periods: list[tuple[int, list[dict[str, Any]]]] = []
     for stage_val, grp in remaining_df.groupby("stage", sort=True):
         # Assign synthetic period indices continuing from the prefix.
         period_idx = last_period_index + int(stage_val) - int(after_stage)
-        remaining_periods.append((period_idx, grp.sort_values(
-            ["date", "match_id"], kind="mergesort",
-        )))
+        sorted_grp = grp.sort_values(["date", "match_id"], kind="mergesort")
+        remaining_periods.append((period_idx, sorted_grp.to_dict(orient="records")))
 
     # ---- Compute start points from prefix season matches -------------------
     prefix_season_standings = build_actual_standings(

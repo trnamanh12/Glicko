@@ -32,6 +32,7 @@ def _ablation_row(name: str, res: dict[str, Any], cfg: GlickoConfig, *, base_bri
         "n_1x2_predictions": int(res.get("n_1x2_predictions", 0)),
         "multiclass_log_loss": float(res.get("multiclass_log_loss", float("nan"))),
         "rps": float(res.get("rps", float("nan"))),
+        "accuracy": float(res.get("accuracy", float("nan"))),
         "market_brier": float(res.get("market_brier", float("nan"))),
         "market_delta": float(res.get("market_delta", float("nan"))),
         "bss_vs_market": float(res.get("bss_vs_market", float("nan"))),
@@ -39,6 +40,8 @@ def _ablation_row(name: str, res: dict[str, Any], cfg: GlickoConfig, *, base_bri
         "market_n_1x2_predictions": int(res.get("market_n_1x2_predictions", 0)),
         "market_multiclass_log_loss": float(res.get("market_multiclass_log_loss", float("nan"))),
         "market_rps": float(res.get("market_rps", float("nan"))),
+        "market_accuracy": float(res.get("market_accuracy", float("nan"))),
+        "Rel. Imp. Brier (%)": (float(base_brier) - brier) / float(base_brier) * 100 if float(base_brier) > 0 else 0.0,
         "config": asdict(cfg),
     }
 

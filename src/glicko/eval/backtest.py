@@ -40,6 +40,7 @@ from glicko.eval.metrics import (
 	multiclass_log_loss_1x2_losses,
 	outcome_calibration_table,
 	ranked_probability_score_losses_1x2,
+	accuracy_1x2,
 )
 from glicko.extensions.draw_model import (
 	DavidsonParams,
@@ -505,12 +506,12 @@ def run_backtest(
 	registry = EntityRegistry(config, fifa_lookup=fifa_lookup, age_lookup=age_lookup) # registry holds base states without inactivity growth applied
 	form_tracker, unbeaten_tracker, team_home_tracker, rolling_dominance_tracker = _initialise_backtest_trackers(config)
 
-	pred_rows: list[dict[str, Any]] = []
-	draw_history: list[tuple[int, float, int]] = []
-	stacking_history: list[tuple[int, dict[str, float], float]] = []
-	historical_ratings: list[dict[str, Any]] = []
-	last_season: str | None = None
-	mid_season_applied: bool = False
+	pred_rows: list[dict[str, Any]] = [] # pred_rows is the list of predictions for each match, which will be converted to a DataFrame at the end; we build it incrementally during the backtest loop
+	draw_history: list[tuple[int, float, int]] = [] # draw_history is a chronological list of tuples (period_index, home_E_scalar, outcome) used to fit the draw model; it grows over time as we observe more matches and outcomes
+	stacking_history: list[tuple[int, dict[str, float], float]] = [] # stacking_history is a chronological list of tuples (period_index, feature_map, S_home) used to fit the stacking model; it grows over time as we observe more matches and outcomes, and is used to build the training arrays for the stacking model refit at each period
+	historical_ratings: list[dict[str, Any]] = [] # historical_ratings is a list of snapshots of all entity ratings at the end of each period, along with period metadata; it's only populated if include_historical_ratings is True, and can be used for analysis or visualization of rating trajectories over time
+	last_season: str | None = None # last_season tracks the season of the last processed period, used to detect season boundaries for optional form/unbeaten/home advantage resets and shock application
+	mid_season_applied: bool = False # mid_season_applied tracks whether the mid-season shock has been applied in the current season, to ensure it's only applied once per season if enabled
 	draw_model_params: OrderedLogitParams | DavidsonParams | None = None
 	stacking_params: StackingParams | None = None
 
@@ -537,9 +538,9 @@ def run_backtest(
 
 		events_t = df.loc[df["period_index"] == t].sort_values(["date", "match_id"], kind="mergesort")
 		# events_t should already be sorted by assign_period_index, but re-sort here to be defensive and ensure spec-aligned ordering (Spec §3.1): by date, then match_id, both with stable sorting to preserve any pre-existing order.
-		period_start_date = _as_match_date(events_t["date"].iloc[0])
-		period_end_date = pd.Timestamp(events_t["date"].max()).normalize()
-		period_draw_history: list[tuple[int, float, int]] = []
+		period_start_date = _as_match_date(events_t["date"].iloc[0]) # period_start_date is the date of the earliest match in this period, used for calculating inactivity growth and as the "current date" for the effective state snapshot; we take it from the first match in events_t, which is sorted by date, to ensure it's the true start date of the period
+		period_end_date = pd.Timestamp(events_t["date"].max()).normalize() # period_end_date is the date of the latest match in this period, used for updating last_active_date after processing all matches; we take it from the max date in events_t to ensure it's the true end date of the period, even if matches are not perfectly sorted by date within the period
+		period_draw_history: list[tuple[int, float, int]] = [] # period_draw_history is a temporary list of draw history tuples for matches in this period, which will be appended to the overall draw_history at the end of the period; we build it incrementally during the match loop, and it allows us to fit the draw model at the start of the next period using only past data, example: if we are in period t, we build period_draw_history for all matches in period t, and then at the start of period t+1, we fit the draw model using draw_history which includes all tuples from previous periods plus the tuples from period_draw_history of period t, ensuring no future data leaks into the draw model fitting. example value: [(0, 0.45, 1), (0, 0.30, 0), (0, 0.25, 2)] where each tuple is (period_index, home_E_scalar, outcome) for a match in the current period t; we then extend draw_history with period_draw_history at the end of the period loop to make these tuples available for fitting the draw model at the start of the next period. This way, the draw model is always fit using only data from completed periods, and never sees any matches from the current or future periods during its fitting process.
 
 		# Ensure team entities exist before snapshotting.
 		for _, row in events_t.iterrows():
@@ -576,6 +577,13 @@ def run_backtest(
 			and curr_season != last_season
 		):
 			unbeaten_tracker.reset_all()
+		if (
+			team_home_tracker is not None
+			and config.team_ha_reset_on_season
+			and last_season is not None
+			and curr_season != last_season
+		):
+			team_home_tracker.reset_all()
 
 		if config.shock_enabled:
 			if last_season is not None and curr_season != last_season:
@@ -614,8 +622,8 @@ def run_backtest(
 		prediction_team_home_tracker = team_home_tracker.snapshot() if team_home_tracker is not None else None
 		prediction_rolling_dominance_tracker = rolling_dominance_tracker.snapshot() if rolling_dominance_tracker is not None else None
 
-		games_by_entity: dict[EntityKey, list[Game]] = {}
-		activity_date_by_entity: dict[EntityKey, date] = {}
+		games_by_entity: dict[EntityKey, list[Game]] = {} # games_by_entity is a mapping from each EntityKey (team or player) to the list of Game objects they are involved in for this period; we build this incrementally during the match loop, and it's used to apply batch updates at the end of the period according to the Glicko-1 or Glicko-2 formulas, ensuring that all entities are updated simultaneously based on their performance in this period without any within-period leakage
+		activity_date_by_entity: dict[EntityKey, date] = {} # activity_date_by_entity is a mapping from each EntityKey to the date of their most recent match in this period; we update this incrementally during the match loop, and it's used to update the last_active_date for each entity at the end of the period, ensuring that inactivity growth is calculated correctly for the next period based on the true last active date of each entity
 
 		# 1) Predict & build games for each match in this period.
 		# Note [Separation of Concerns]: Predictions use prediction-time covariates only (e.g., Form, Unbeaten, Tactical).
@@ -875,10 +883,25 @@ def run_backtest(
 			)
 
 			if team_home_tracker is not None:
+				# Direction 2: Calculate Neutral E (without any H) for the tracker
+				if config.team_ha_double_count_fix == "direction2_tracker_neutral":
+					E_for_tracker = float(
+						predict_home_E(
+							rating_system=config.rating_system,
+							home_state=h_eff,
+							away_state=a_eff,
+							home_advantage_R=0.0,
+							config=config,
+						)
+					)
+				else:
+					E_for_tracker = float(home_E_base)
+					
 				team_home_tracker.update_from_home_result(
 					h_key,
 					S=float(row["S_home"]),
-					E=float(home_E_base),
+					E=E_for_tracker,
+					update_version=config.team_ha_update_version,
 				)
 
 			# Update form online from the *base* residual (excluding form adjustment).
@@ -906,19 +929,26 @@ def run_backtest(
 			# 2) Build per-entity games for this rating period.
 			# --- Team-mode games (always created for team and hybrid modes) ---
 			if config.rating_mode in ("team", "hybrid"):
+				# Direction 1: Core aware of H
+				a_eff_R_for_home = float(a_eff.R)
+				h_eff_R_for_away = float(h_eff.R)
+				if config.team_ha_double_count_fix == "direction1_core_aware":
+					a_eff_R_for_home -= float(team_home_advantage_R)
+					h_eff_R_for_away += float(team_home_advantage_R)
+					
 				games_by_entity.setdefault(h_key, []).append(
 					Game(
 						opp_key=a_key,
-						opp_R=float(a_eff.R),
+						opp_R=a_eff_R_for_home,
 						opp_RD=float(a_eff.RD),
 						S=S_home_update,
 						weight=float(omega),
 					)
-				)
+				) # we build the Game object for the home team (h_key) with the opponent being the away team (a_key), using a_eff_R_for_home which may have been adjusted for home advantage if direction1_core_aware is enabled; we also include the opponent's RD, the score S_home_update, and the dominance weight omega. This Game object will be used later to update the home team's rating based on this match.
 				games_by_entity.setdefault(a_key, []).append(
 					Game(
 						opp_key=h_key,
-						opp_R=float(h_eff.R),
+						opp_R=h_eff_R_for_away,
 						opp_RD=float(h_eff.RD),
 						S=S_away_update,
 						weight=float(omega),
@@ -928,18 +958,31 @@ def run_backtest(
 				activity_date_by_entity[a_key] = match_date
 
 			# --- Player-mode games (Spec §2.4, §18) ---
+			# Note [Player Games]: In player mode, we create games for both teams' players, using the same opponent team ratings (adjusted for home advantage if direction1_core_aware is enabled) for all players on the same team. This means that all home players will have games against the away team's effective rating, and all away players will have games against the home team's effective rating, ensuring consistency in how player games are constructed relative to the team-level ratings and home advantage adjustments.
 			if is_player_mode:
+				# Direction 1: Core aware of H
+				a_eff_R_for_home = float(a_eff.R)
+				h_eff_R_for_away = float(h_eff.R)
+				if config.team_ha_double_count_fix == "direction1_core_aware":
+					a_eff_R_for_home -= float(team_home_advantage_R)
+					h_eff_R_for_away += float(team_home_advantage_R)
+					
+				a_eff_for_home = a_eff.copy()
+				a_eff_for_home.R = a_eff_R_for_home
+				h_eff_for_away = h_eff.copy()
+				h_eff_for_away.R = h_eff_R_for_away
+				
 				# Home players vs away team.
 				home_player_games = _build_player_games(
 					row, "home",
 					opp_team_key=a_key,
-					opp_team_eff=a_eff,
+					opp_team_eff=a_eff_for_home,
 					S_update=S_home_update,
 					omega=omega,
 					config=config,
 					registry=registry,
 					current_period=int(t),
-				)
+				) # home_player_games is a mapping from each home player EntityKey to their corresponding Game object for this match, built using the _build_player_games function which takes into account the opponent team's effective rating (a_eff_for_home), the score update S_home_update, the dominance weight omega, and other contextual information from the row and registry. This allows us to create individualized games for each player based on the team-level matchup and the match outcome. We then iterate over these home_player_games and add them to the games_by_entity mapping, and also update the activity_date_by_entity for each player to the match date, ensuring that their rating updates will be based on the correct opponent representation and that their last active date is accurately tracked for inactivity growth in future periods. 
 				for p_key, game in home_player_games.items():
 					games_by_entity.setdefault(p_key, []).append(game)
 					activity_date_by_entity[p_key] = match_date
@@ -948,7 +991,7 @@ def run_backtest(
 				away_player_games = _build_player_games(
 					row, "away",
 					opp_team_key=h_key,
-					opp_team_eff=h_eff,
+					opp_team_eff=h_eff_for_away,
 					S_update=S_away_update,
 					omega=omega,
 					config=config,
@@ -978,17 +1021,21 @@ def run_backtest(
 		# Note [Simultaneous Batch Update]: The Glicko math assumes all games in a rating period 
 		# are played simultaneously against opponents with known, fixed ratings. We compute the delta 
 		# for everyone using the snapshot, and only apply the mutations below.
+
 		updates: dict[EntityKey, EntityState] = {}
+		# updates is a mapping from each EntityKey to their new EntityState after applying the Glicko update based on the games they played in this period; we build this mapping by iterating over each entity and their corresponding games in games_by_entity, using the base_snapshot to get the initial state for the update calculations, and then applying either glicko1_period_update or glicko2_period_update depending on the rating system. This allows us to calculate all updates based on a consistent snapshot of ratings at the start of the period, ensuring that the updates are simultaneous and there is no within-period leakage of rating changes affecting other updates.
 		for key, games in games_by_entity.items():
-			base_self = base_snapshot.get(key)
+
+			base_self = base_snapshot.get(key) # we get the base_self state from the base_snapshot, which represents the state of the entity at the start of the period before any matches are processed. This ensures that all updates are calculated based on a consistent snapshot of ratings at the start of the period, without any within-period leakage. However, if base_self is None, it means this entity was not present in the snapshot, which can happen if it was created during this period (e.g., a player who appears for the first time). In that case, we need to get its current state from the registry, since it won't be in the base_snapshot. This is necessary to ensure that we have a valid state for the entity to apply the update, even if it wasn't present at the start of the period. We then copy this state to use as the base_self for the update calculations.
 			if base_self is None:
 				# Entity was just created this period; use its current state.
-				base_self = registry.get(key)
+				base_self = registry.get(key) # we go back to the registry to get the current state of the entity, which should exist since it was created during this period; this is necessary because it won't be in the base_snapshot which was taken at the start of the period before this entity was created. We need to use the actual current state of the entity for the update, rather than a non-existent snapshot.
 				if base_self is None:
 					continue
 				base_self = base_self.copy()
 
 			if config.rating_system == "glicko1":
+				# For Glicko-1, we apply inactivity growth to the effective snapshot ratings used for the update, but we do NOT update sigma or apply inactivity growth to the base_self state, since Glicko-1 does not have a volatility parameter and the rating deviation already grows with inactivity. This means that for Glicko-1, the main effect of inactivity is through the increased RD in the effective snapshot, which leads to larger rating changes when an inactive player returns to play, but we don't need to adjust sigma or do anything special with the base_self state for inactivity.
 				self_eff = eff_snapshot.get(key, base_self)
 				R_new, RD_new = glicko1_period_update(self_eff, games, config.q)
 				updates[key] = EntityState(
@@ -999,12 +1046,13 @@ def run_backtest(
 					last_active_date=activity_date_by_entity.get(key, period_start_date),
 				)
 			else:
+				# For Glicko-2, we need to calculate inactivity growth for the base_self state to determine the correct sigma update, since sigma is affected by the volatility update which depends on the time since last activity. We also apply inactivity growth to the effective snapshot ratings used for the update, which affects the rating changes. This means that for Glicko-2, we need to carefully calculate inactivity growth for both the base_self state (to get the correct sigma update) and the effective snapshot (to get the correct rating updates), ensuring that both aspects of inactivity are properly accounted for in the period update. The _inactivity_dt_for_state function calculates the time difference for inactivity growth based on the last active period and date of the entity, and this is used in the glicko2_period_update function
 				inactivity_dt = _inactivity_dt_for_state(
 					base_self,
 					config=config,
 					current_period=int(t),
 					current_date=period_start_date,
-				)
+				) # we calculate inactivity_dt for the base_self state, which represents the time difference used for calculating inactivity growth in the Glicko-2 update; this is important because the sigma update in Glicko-2 depends on how long the entity has been inactive, so we need to get this right based on the last active period and date of the entity. We also pass this inactivity_dt to the glicko2_period_update function, which will use it to apply inactivity growth to the ratings and to calculate the new sigma.
 				R_new, RD_new, sigma_new = glicko2_period_update(
 					base_self,
 					games,
@@ -1106,6 +1154,7 @@ def run_backtest(
 	market_n_predictions = 0
 	market_multiclass_log_loss = float("nan")
 	market_rps = float("nan")
+	market_accuracy = float("nan")
 	market_n_1x2_predictions = 0
 	market_calibration_expected_score: pd.DataFrame | None = None
 	market_mask = pd.Series(False, index=pred_df.index, dtype=bool)
@@ -1158,6 +1207,12 @@ def run_backtest(
 			)
 			market_multiclass_log_loss = float(np.asarray(pred_df.loc[market_prob_mask, "market_log_loss_1x2"], dtype=float).mean())
 			market_rps = float(np.asarray(pred_df.loc[market_prob_mask, "market_rps_loss"], dtype=float).mean())
+			market_accuracy = float(accuracy_1x2(
+				np.asarray(pred_df.loc[market_prob_mask, "S_home"], dtype=float),
+				np.asarray(pred_df.loc[market_prob_mask, "market_home_prob"], dtype=float),
+				np.asarray(pred_df.loc[market_prob_mask, "market_draw_prob"], dtype=float),
+				np.asarray(pred_df.loc[market_prob_mask, "market_away_prob"], dtype=float),
+			))
 
 	brier = brier_score_expected(S_home_arr, home_E_arr)
 	brier_scalar = brier_score_expected(S_home_arr, home_E_scalar_arr)
@@ -1176,12 +1231,19 @@ def run_backtest(
 	n_1x2_predictions = 0
 	multiclass_log_loss = float("nan")
 	rps = float("nan")
+	accuracy = float("nan")
 	if "home_win_prob" in pred_df.columns:
 		model_1x2_mask = pred_df[["home_win_prob", "draw_prob", "away_win_prob"]].notna().all(axis=1)
 		n_1x2_predictions = int(model_1x2_mask.sum())
 		if n_1x2_predictions > 0:
 			multiclass_log_loss = float(np.asarray(pred_df.loc[model_1x2_mask, "log_loss_1x2"], dtype=float).mean())
 			rps = float(np.asarray(pred_df.loc[model_1x2_mask, "rps_loss"], dtype=float).mean())
+			accuracy = float(accuracy_1x2(
+				np.asarray(pred_df.loc[model_1x2_mask, "S_home"], dtype=float),
+				np.asarray(pred_df.loc[model_1x2_mask, "home_win_prob"], dtype=float),
+				np.asarray(pred_df.loc[model_1x2_mask, "draw_prob"], dtype=float),
+				np.asarray(pred_df.loc[model_1x2_mask, "away_win_prob"], dtype=float),
+			))
 
 	team_home_advantages_df: pd.DataFrame | None = None
 	if team_home_tracker is not None:
@@ -1261,9 +1323,11 @@ def run_backtest(
 		"n_1x2_predictions": int(n_1x2_predictions),
 		"multiclass_log_loss": float(multiclass_log_loss),
 		"rps": float(rps),
+		"accuracy": float(accuracy),
 		"market_brier": float(market_brier),
 		"market_multiclass_log_loss": float(market_multiclass_log_loss),
 		"market_rps": float(market_rps),
+		"market_accuracy": float(market_accuracy),
 		"market_delta": float(market_delta),
 		"bss_vs_market": float(bss_vs_market),
 		"market_n_predictions": int(market_n_predictions),

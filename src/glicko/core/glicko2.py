@@ -68,7 +68,7 @@ def compute_v(
 	"""
 	mu_i = float(mu_i)
 	sum_term = 0.0
-	for mu_j, phi_j, _S, w in games_internal:
+	for mu_j, phi_j, _S, w in games_internal: 
 		w = float(w)
 		if w == 0.0:
 			continue
@@ -113,14 +113,14 @@ def compute_score_sum(
 def compute_delta(
 	mu_i: float,
 	v: float,
-	games_internal: list[tuple[float, float, float, float]],
+	games_internal: list[tuple[float, float, float, float]], 
 	*,
 	link_function: LinkFunction = "logistic",
 	student_t_nu: float = 7.0,
 ) -> float:
 	"""Compute Δ for a set of games.
 
-	`games_internal` rows are (mu_j, phi_j, S, w).
+	`games_internal` rows are (mu_j, phi_j, S, w). where 
 	Weighting requirement: multiply each opponent contribution by w.
 	"""
 	mu_i = float(mu_i)
@@ -192,7 +192,7 @@ def glicko2_period_update(
 		return (float(R_new), float(RD_new), sigma)
 
 	# Convert games to internal scale.
-	games_internal: list[tuple[float, float, float, float]] = []
+	games_internal: list[tuple[float, float, float, float]] = [] # (mu_j, phi_j, S, w)
 	for g in games:
 		mu_j, phi_j = to_mu_phi(g.opp_R, g.opp_RD, s)
 		games_internal.append((mu_j, phi_j, float(g.S), float(g.weight)))

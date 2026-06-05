@@ -33,6 +33,9 @@ class GlickoConfig:
     team_home_advantage_enabled: bool = False
     team_home_advantage_alpha: float = 0.15
     team_home_advantage_k_R: float = 30.0
+    team_ha_update_version: Literal["v1_naive", "v2_bayesian"] = "v2_bayesian"
+    team_ha_double_count_fix: Literal["none", "direction1_core_aware", "direction2_tracker_neutral"] = "none"
+    team_ha_reset_on_season: bool = True
 
     # --- Glicko-1 ---
     c: float | None = None
@@ -85,7 +88,7 @@ class GlickoConfig:
     stacking_window_periods: int | None = None
     stacking_l2: float = 1e-3
     stacking_l1_ratio: float = 0.5
-    stacking_max_iter: int = 200
+    stacking_max_iter: int = 1000
     # When True (default), the stacking model uses market odds (market_home_E,
     # market_gap) as input features.  Set to False to evaluate the model fairly
     # against the market — the market benchmark metrics are still computed and
@@ -98,7 +101,7 @@ class GlickoConfig:
     fifa_prior_enabled: bool = False
     fifa_gamma: float = 10.0
     fifa_R_base: float = 1500.0
-    fifa_F_center: float = 67.0
+    fifa_F_center: float = 73.0
     fifa_initial_RD: float = 300.0
 
     position_weights_enabled: bool = False
@@ -171,6 +174,16 @@ class GlickoConfig:
             raise ValueError(
                 "mov_model must be one of 'logistic'|'surprise_adjusted', "
                 f"got {self.mov_model!r}"
+            )
+        if self.team_ha_update_version not in ("v1_naive", "v2_bayesian"):
+            raise ValueError(
+                "team_ha_update_version must be one of 'v1_naive'|'v2_bayesian', "
+                f"got {self.team_ha_update_version!r}"
+            )
+        if self.team_ha_double_count_fix not in ("none", "direction1_core_aware", "direction2_tracker_neutral"):
+            raise ValueError(
+                "team_ha_double_count_fix must be one of 'none'|'direction1_core_aware'|'direction2_tracker_neutral', "
+                f"got {self.team_ha_double_count_fix!r}"
             )
 
         for name, val in (
