@@ -88,8 +88,7 @@ To maintain determinism and reproducibility, the project strictly separates stat
 
 **Documentation:**
 - `AGENTS.md` - Mandatory reading for AI agents and contributors detailing invariants and truth sources.
-- `Specification.md` - Mathematical definitions, behavioral specifications, and pseudocode.
-- `PROJECT_GUIDE.md` - Newcomer walkthrough and architecture map.
+
 
 ## Quick Start
 
