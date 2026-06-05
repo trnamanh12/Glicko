@@ -51,7 +51,9 @@ def main() -> None:
         market_benchmark_enabled=True,
         form_enabled=True,
         dominance_weighting_enabled=True,
-        tactical_covariate_enabled=True,
+        # Note: Stacking tactical gaps can be enabled via:
+        # stacking_enabled=True,
+        # stacking_tactical_gap_enabled=True,
         
         # Player-specific (only used if rating_mode="player")
         fifa_prior_enabled=False,

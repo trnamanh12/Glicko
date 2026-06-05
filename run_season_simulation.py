@@ -109,7 +109,7 @@ def main() -> None:
         form_enabled=args.form,
         unbeaten_enabled=args.unbeaten,
         team_home_advantage_enabled=args.team_home_adv,
-        tactical_covariate_enabled=args.tactical,
+        # Note: tactical covariate is not in GlickoConfig; stacking tactical gaps are backtest-only
     )
 
     # [Step 4] Load the complete historical match data dataset.
